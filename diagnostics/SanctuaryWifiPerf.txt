@@ -1,0 +1,24 @@
+==== SUMMARY ====
+Uplink capacity: 20.752 Mbps
+Downlink capacity: 90.319 Mbps
+Uplink Responsiveness: Low (3.799 seconds | 15 RPM)
+Downlink Responsiveness: Medium (100.608 milliseconds | 596 RPM)
+Idle Latency: 47.037 milliseconds | 1275 RPM
+==== SUMMARY ====
+Uplink capacity: 21.498 Mbps
+Downlink capacity: 90.536 Mbps
+Uplink Responsiveness: Low (1.601 seconds | 37 RPM)
+Downlink Responsiveness: Medium (96.971 milliseconds | 618 RPM)
+Idle Latency: 108.641 milliseconds | 552 RPM
+==== SUMMARY ====
+Uplink capacity: 19.088 Mbps
+Downlink capacity: 87.935 Mbps
+Uplink Responsiveness: Low (3.118 seconds | 19 RPM)
+Downlink Responsiveness: Medium (93.982 milliseconds | 638 RPM)
+Idle Latency: 117.552 milliseconds | 510 RPM
+==== SUMMARY ====
+Uplink capacity: 11.516 Mbps
+Downlink capacity: 84.955 Mbps
+Uplink Responsiveness: Low (1.565 seconds | 38 RPM)
+Downlink Responsiveness: Medium (135.108 milliseconds | 444 RPM)
+Idle Latency: 46.056 milliseconds | 1302 RPM

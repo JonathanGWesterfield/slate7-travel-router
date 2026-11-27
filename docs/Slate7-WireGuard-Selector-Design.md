@@ -1,0 +1,434 @@
+# WireGuard VPN selector for the GL.iNet Slate 7
+
+Software design and implementation plan · 26 November 2026
+
+## 1. Design decision
+
+Run a small OpenWrt service that benchmarks saved Proton VPN WireGuard profiles over the router’s current uplink. Maintain one active tunnel and one reusable test slot. During a benchmark, clients continue to use the active tunnel. After a candidate qualifies, switch the protected LAN’s routing and DNS to it. A separate kernel firewall guard controls which interface can carry forwarded traffic at all times, including during boot, switching, service failure and recovery.
+
+The first release supports IPv4 client internet over Proton WireGuard or directly over the selected uplink. Add Tailscale as a fourth configuration after the core forwarding guard is verified. Tailscale can use a personal device at home or an EC2 instance as its exit. Keep routed client IPv6 blocked in every mode, including the Tailscale release, and keep local administration available. The supplied Proton profile supports IPv6 inside the tunnel and has an alternate IPv6 transport endpoint. Those independent features have their own follow-on packet-path tests. This plan assumes routed Ethernet WAN and Wi-Fi repeater uplinks. [GL.iNet Slate 7 user guide][gl-slate] · [Proton WireGuard downloads][proton-conf] · [GL.iNet Tailscale guide][gl-ts]
+
+### Operating modes
+
+| Mode | Client internet path | Behavior on failure |
+|---|---|---|
+| **VPN Auto** (`vpn-auto`) | Prefer a qualifying Proton WireGuard profile. Background probes can qualify a replacement. An operator-enabled Tailscale fallback ranks below every qualifying Proton profile. | Try eligible Proton profiles first. If none qualify, try configured Tailscale exits in order. Block if no encrypted path is usable. A healthy but slow Proton profile can be retained if a performance-based fallback fails. |
+| **VPN Fixed** (`vpn-fixed <profile-id>`) | One operator-selected WireGuard profile. Scheduled candidate tests and profile changes are disabled, so the selected endpoint stays fixed during a comparison. | Block internet access while retrying the selected profile. |
+| **Tailscale Exit** (`tailscale <exit-id>`) | An approved personal device or EC2 instance carries internet traffic. A manual selection pins one exit. | Block while retrying the pinned exit. VPN Auto may try the next authorized Tailscale exit when it is handling an automatic fallback. |
+| **Direct** (`direct`) | Ordinary routed LAN-to-WAN IPv4, with the OpenWrt stateful firewall, WAN masquerading and local management protections active. Both VPN backends are stopped. | Block client internet access if the approved WAN path disappears. Revalidate a replacement uplink before reopening Direct. |
+
+Direct requires explicit local activation and has no place in the fallback order. A Direct session lasts until the user changes mode, pauses the service, or the daemon or router restarts. Restart restores the last configured protected mode after validation. If VPN Auto was configured, startup tries Proton first even if Tailscale was the last effective backend. Show requested mode and effective route separately. [OpenWrt default firewall configuration][ow-fw-default] · [OpenWrt firewall zones][ow-firewall]
+
+### Success criteria
+
+| Requirement | Observable result |
+|---|---|
+| Benchmark in the background | A download or call on the LAN keeps using the active VPN exit while candidate probes use the test tunnel. |
+| Choose a better server | Comparable, repeatable measurements drive a switch. The active profile stays in use when results are close or inconclusive. |
+| Fail over | After repeated data-plane health failures, try Proton candidates first, then approved Tailscale exits when automatic fallback is enabled. Client internet access stops if no encrypted path is usable. |
+| Fail closed in VPN modes | An upstream capture shows no direct client traffic or client-triggered DNS across startup, tunnel loss, switching, reloads, or a selector crash. IPv6 forwarding remains blocked in every mode in the first release. |
+| Establish a direct baseline | A wired LAN client can test the same destinations through the same router and uplink with the VPN out of the path. Unsolicited WAN connections and WAN management remain blocked. |
+| Keep local recovery access | A LAN client can still reach the router’s admin UI or SSH while outbound internet access is blocked. |
+
+## 2. Slate 7 firmware boundary
+
+GL.iNet’s firmware matrix lists Slate 7 GL-BE3600 firmware **4.10.1** as **Qualcomm QSDK, OpenWrt 23.05-based**. That is the documented baseline, and the installed build still has to be identified on the router. Current GL.iNet VPN Dashboard documentation describes priority-ordered profile failover on supported firmware. Verify whether the installed build exposes that feature. The custom selector is for measured performance ranking and isolated probing. It owns these two tunnels, their rules, and their DNS selection. GL.iNet’s VPN Dashboard must release management of this traffic before the custom selector takes over. Leave uplink selection and repeater management with netifd and GL.iNet. [GL.iNet firmware matrix][gl-fw] · [GL.iNet VPN Dashboard][gl-vpn] · [GL.iNet kill switch modes][gl-kill] · [OpenWrt network configuration][ow-network]
+
+### Factory firmware and customization
+
+Keep the factory build for GL.iNet’s travel features and use **System → Advanced Settings → Go To LuCI** for advanced configuration or root SSH for `uci`, scripts, and `procd` services. LuCI and the dashboard configure the same installed system. Vendor services may reapply settings they own, so transfer ownership of the managed VPN functions before changing their rules. Kernel modules and packages must fit the exact build and hardware. The OpenWrt version label alone does not establish compatibility. An official upstream image for this exact model was unverified during review. The available community port is separate from the implementation plan. [GL.iNet Advanced Settings][gl-luci] · [GL.iNet SSH guide][gl-ssh] · [GL.iNet firmware matrix][gl-fw] · [OpenWrt package dependency FAQ][ow-package-compat] · [OpenWrt Firmware Selector][ow-selector] · [Community Slate 7 port][community-slate]
+
+### Travel uplink setup
+
+Keep the Slate in **Router Mode**. In **Internet → Repeater → Connect**, choose the hotel, café, or hotspot Wi-Fi, enter its credentials, and apply. Connect client devices to the Slate’s own Wi-Fi or Ethernet. The Slate retains its private subnet and firewall. Repeater selects the physical uplink while the selector controls whether traffic exits via Proton, Tailscale, or Direct. [GL.iNet Slate 7 user guide][gl-slate] · [GL.iNet Repeater guide][gl-repeater]
+
+Before implementation, collect the following over wired LAN management. Keep the captured output local and redact network details before sharing it. Avoid key-dumping commands such as `wg show all dump` and `wg showconf` in support logs. [GL.iNet SSH guide][gl-ssh] · [WireGuard quick start][wg-quick]
+
+```sh
+ubus call system board
+ubus call network.interface dump
+ip -4 rule show
+ip -6 rule show
+ip -4 route show table all
+nft list ruleset
+fw4 print
+```
+
+Confirm the LAN and guest ingress devices, actual Ethernet and repeater egress devices, mark and routing table usage, package availability, and which firewall or acceleration paths carry forwarded traffic. Check for GL.iNet VPN rules, DNS overrides, AdGuard Home, and other policy routing services. Require working `wg`, `nft`, policy-capable `ip`, and a TLS-enabled `curl` supporting interface binding. Use a compatible package from the installed firmware’s feed if a utility is missing. Verify the custom boot and firewall hooks on this firmware before enabling the selector on the primary LAN. This design requires no firmware flash. [OpenWrt firewall configuration][ow-firewall] · [OpenWrt procd source][ow-procd] · [GL.iNet Slate 7 user guide][gl-slate] · [curl manual][curl]
+
+## 3. Profile ingestion
+
+The supplied `AsusWRTUS-NY-718.conf` identifies the `US-NY#718` peer. Its `PrivateKey` is omitted here. Use fresh Proton downloads with **Platform → Router** for deployment and generate each saved profile as its own credential. The importer should work with this sample’s structure. [Proton OpenWrt setup][proton-ow] · [Proton WireGuard downloads and multiple tunnels][proton-conf]
+
+| Sample field | Observed value | First-release handling |
+|---|---|---|
+| Interface `PrivateKey` | Present | Store as a secret. Use a root-only file or file descriptor to configure WireGuard. Keep it out of arguments, logs, status and exports. |
+| Interface `Address` | `10.2.0.2/32`, `2a07:b944::2:2/128` | Parse both. Assign the documented IPv4 address for the current slot. Preserve IPv6 metadata for a later implementation. |
+| Interface `DNS` | `10.2.0.1`, `2a07:b944::2:1` | Use the slot’s IPv4 Proton resolver while the slot is selected. Preserve IPv6 metadata. |
+| Peer `PublicKey` | Present | Validate and load unchanged with its matching endpoint. |
+| Peer `AllowedIPs` | `0.0.0.0/0`, `::/0` | Validate the exported values. Load the IPv4 wildcard into WireGuard for this release. Install Linux routes explicitly in selector-owned tables. |
+| Peer `Endpoint` | `149.40.49.30:51820` | Use the active numeric IPv4 endpoint. The commented IPv6 endpoint stays inactive. |
+| Peer `PersistentKeepalive` | `25` seconds | Preserve the value. Use application-level probes for health. |
+| Export comments | Moderate NAT on, NetShield `0`, NAT-PMP off, VPN Accelerator on | Keep these as comparison metadata. Generate candidates with consistent Proton options when comparing endpoints. |
+
+Implement a strict parser for a single `[Interface]` and a single `[Peer]`. Accept blank lines, comments, comma-separated address lists, and the recognized fields above. Optionally support `PresharedKey` as a second secret. Reject missing fields, duplicate active fields, multiple peers, invalid key encoding, nonnumeric endpoints in this release, out-of-range ports, shell hooks and unsupported routing directives. Parse addresses as addresses and treat comments as inert text. Derive a client public-key fingerprint locally to detect reused client keys. Keep profiles in a root-only directory such as `/etc/wg-selector/profiles`, with files mode `0600` and transient configuration mode `0600` under `/tmp/wg-selector`. Pass arguments directly and clean up transient key material after applying it. [WireGuard quick start][wg-quick] · [Proton WireGuard downloads][proton-conf]
+
+Use Proton’s documented simultaneous-tunnel convention. Slot 0 gets `10.2.0.2/32` and resolver `10.2.0.1`. Slot 1 gets `10.3.0.2/32` and resolver `10.3.0.1`. A profile can occupy either slot. Keep the active slot in place after promotion and reuse the other slot. Validate the modification against the exact Proton profiles and test simultaneous working traffic before proceeding. If a profile pair shares a client key, cannot pass simultaneous tests, or conflicts with the local address plan, exclude that pair from background testing until resolved. An operator can still test profiles individually during a maintenance window with the guard closed. [Proton WireGuard downloads and multiple tunnels][proton-conf]
+
+## 4. Networking and kill switch
+
+### Routing ownership
+
+Use `ip` and `wg setconf` to manage the two kernel interfaces, `wgp0` and `wgp1`. The selector installs addresses, MTU, the single peer and its UDP mark. OpenWrt’s WireGuard integration distinguishes `AllowedIPs` from installing routes. This design keeps profile rotation independent of `/etc/config/network` and avoids a network reload on every switch. Provision the two tunnel device names in a persistent `vpnselect` firewall zone with IPv4 masquerading and WAN-style restrictive input and forwarding. Allow forwarding from protected zones to `vpnselect` and remove their WAN forwarding, including vendor-generated exceptions that would conflict. Validate device-name matching in the actual generated ruleset. Proton’s Moderate NAT setting and the router’s VPN-zone masquerading are independent settings. [OpenWrt WireGuard examples][ow-wg] · [OpenWrt packages documentation on route installation][ow-shunt] · [OpenWrt firewall configuration][ow-firewall] · [Proton OpenWrt setup][proton-ow] · [Proton Moderate NAT][proton-nat]
+
+| Traffic | Routing decision | Enforcement |
+|---|---|---|
+| Packets addressed to the router | Kernel local table stays first. | Existing LAN admin, DHCP and DNS input policy. |
+| Encrypted WireGuard UDP from either slot | Reserved WireGuard socket mark selects the physical uplink route. Use `main` if it resolves to the true upstream path on the installed build. A terminal rule follows the underlay lookup. | Router output guard allows marked UDP to the exact loaded endpoint IP and port over an approved upstream device. |
+| Router-originated probes and resolver traffic | An `oif` policy rule selects the bound Proton slot, Tailscale interface, or approved physical uplink in Direct. A terminal rule follows each bound lookup. | Router DNS may egress only through the interface and to the resolver approved for the effective mode. Tailscale bootstrap has separate, process-scoped rules. |
+| Forwarded IPv4 from a managed client network | Per-ingress rules select the active table. Its preferred default points to the selected Proton slot, the Tailscale interface, or the approved WAN route in Direct. An unreachable default at a higher metric and a terminal rule cover missing routes. | The independent guard checks the selected egress and the relevant fw4 zone applies masquerading. |
+| Forwarded IPv6 | Block Internet forwarding in both directions. Suppress upstream prefix delegation, IPv6 default-router advertisements, and relay features on protected LANs for this release. | An early `inet` guard drops forwarded IPv6 even if clients have stale addresses or default routes. |
+
+Reserve priorities and marks after inspecting the live rules. Order the marked WireGuard exception first after `local`, followed by the bound-socket and protected-ingress rules, then the firmware’s general lookup. Install the protected ingress rules paired with terminal `unreachable` rules before publishing a VPN default. If the device route disappears, packets fail with no fallback to the physical default. For returned VPN packets, preserve the LAN subnet routes in `main`. Verify reverse-path filtering, source selection, and bidirectional forwarding on both uplink types. [OpenWrt netifd routing documentation][ow-iprules] · [Linux `ip rule` reference][ip-rule] · [WireGuard routing and marks][wg-routing]
+
+| Example IPv4 rule priorities | Selector and action |
+|---|---|
+| `0` | Kernel `local` lookup. |
+| `100` / `101` | Reserved WireGuard mark → lookup physical uplink in `main` → `unreachable` on miss. |
+| `110` / `111` | Local socket bound to `wgp0` → lookup table `201` → `unreachable` on miss. |
+| `120` / `121` | Local socket bound to `wgp1` → lookup table `202` → `unreachable` on miss. |
+| `130` / `131` | Protected LAN ingress → lookup table `200` → `unreachable` on miss. Allocate a separate pair for protected guest ingress. |
+| Firmware rules and main defaults | Existing lookups for everything else. The independent guard still applies. |
+
+The priorities and IDs are examples. Each pair uses the same selector on both rules. Table `200` has one changeable preferred IPv4 default. Tables `201` and `202` are independent probe tables. Set the WireGuard slot’s inner IPv4 address as the preferred source for that slot’s default route. In Direct, mirror only the approved netifd device, its connected route, and the current gateway or point-to-point default into table `200`. Install the bound-WAN DNS lookup while Direct is active, with its own terminal rule. If `main` lacks a reliable physical default for WireGuard transport, use a dedicated underlay table populated from the selected netifd uplink and keep the same marked-rule ordering. [Linux routing policy reference][ip-rule] · [WireGuard routing and marks][wg-routing]
+
+### Independent guard
+
+Use a persistent `inet` nftables table owned by a dedicated guard init service. Its `forward` and `output` base chains run before firewall4’s ordinary filter priority. Keep that table separate from the fw4 table so a normal fw4 reload does not erase its state. Keep ordinary fw4 zone rules as a second layer. The guard allows managed clients to send IPv4 only to the selected Proton slot or Tailscale interface, with established or related IPv4 return traffic from that interface. In Direct, the same pattern applies only between authorized client networks and the chosen WAN device. Drop other routed forwarding. An empty selected-egress set means no client forwarding. Local admin traffic terminates at the router and remains governed by input rules. This policy assumes router mode, where the WAN is physically or logically separate from client bridges. [OpenWrt firewall configuration and includes][ow-firewall] · [OpenWrt firewall4 chain order][ow-fw4]
+
+For router-originated output, allow local management and responses on loopback and LAN, mode-specific DNS, and the minimum physical-uplink control traffic. On this IPv4 baseline, the expected upstream traffic is DHCPv4 and ARP at layer 2, plus marked WireGuard UDP to loaded Proton endpoints, process-scoped Tailscale transport, or Direct DNS as appropriate for the active backend. Section 8 defines the Tailscale transport exception. Include any other firmware-specific bootstrap dependency explicitly after inspection. Keep software and hardware flow offloading and vendor acceleration disabled for the first release and hold that setting constant across timed comparisons. Confirm from upstream packet capture that enforcement is effective. [OpenWrt firewall configuration][ow-firewall] · [OpenWrt firewall4 chain order][ow-fw4] · [Netfilter flowtable packet path][flowtable] · [GL.iNet Network Acceleration][gl-accel]
+
+Install the guard in a closed state before allowing protected forwarding during boot or recovery. Treat a verified boot-time ordering as a release gate. If the installed firmware cannot guarantee that ordering, leave the design on a test segment until an earlier boot hook or an equivalent persistent gate is validated. On firewall or network changes, reconcile the expected hooks, sets and routes before reopening the guard. Destructive operations such as a global `nft flush ruleset` are recovery actions to perform from local access with WAN disconnected. [OpenWrt firewall4 include positions][ow-includes] · [OpenWrt procd source][ow-procd]
+
+### Resolver behavior
+
+Use dnsmasq for LAN DNS. Set `noresolv`, remove automatic upstream fallback on the managed DNS path, and disable competing vendor encrypted-DNS or AdGuard upstreams for the managed clients. Publish `server=<resolver>@<interface>` in a managed `servers-file`. A Proton path uses the approved Proton resolver for the selected slot. Tailscale uses the resolver configured for its exit policy and binds it to the TUN interface. Direct uses an operator-configured IPv4 resolver or a resolver from the current WAN lease, read explicitly from netifd and bound to the selected uplink. Verify that the installed dnsmasq build supports the directive and that OpenWrt passes it through, using a small managed dnsmasq config fragment if needed. Replace the servers file atomically, signal the managed dnsmasq instance to reload the list and clear cache, and verify with an uncached query. Start with an empty file. When offline, local DHCP, local DNS names, and admin access can continue. Fresh external lookups fail. The output guard limits resolver traffic even when a stale or incorrect dnsmasq configuration is loaded. [OpenWrt DNS configuration examples][ow-dns] · [dnsmasq manual][dnsmasq] · [Proton OpenWrt DNS setup][proton-ow]
+
+### Direct mode firewall configuration
+
+Keep the physical uplink in OpenWrt’s `wan` zone with WAN input and unsolicited forwarding rejected and IPv4 masquerading enabled. Keep WAN-side admin access, UPnP and automatic port mappings disabled for the baseline. Retain local DHCP, DNS and management rules, guest isolation, and established or related return traffic. Leave permanent LAN-to-WAN forwarding absent. Provision a narrow fw4 rule that admits authorized IPv4 LAN-to-WAN forwarding only when its runtime Direct allowlist is populated. Match both the authorized ingress and selected WAN egress. Default the fw4 allowlist to empty on boot or reload. Update it and the independent guard’s Direct allowlist in one validated nftables transaction when opening the mode. This keeps normal stateful filtering and NAT in fw4 and lets the early guard stop previously established Direct connections when leaving the mode. By default authorize only the main LAN in Direct. Leave guest internet blocked unless explicitly included, with its isolation rules still in place. [OpenWrt default firewall configuration][ow-fw-default] · [OpenWrt firewall configuration][ow-firewall] · [OpenWrt firewall4 include positions][ow-includes]
+
+Example selector settings for the regular-traffic baseline. The implementation resolves the current physical uplink from netifd and maps the logical `lan` name to the verified client bridge. These settings define Direct behavior. The local mode command activates it.
+
+```uci
+config direct 'baseline'
+    list client_network 'lan'
+    option resolver_source 'uplink'
+```
+
+## 5. Measurement and selection
+
+Run a cheap health check independently of the performance benchmark. Send bounded HTTPS probes to two independently hosted, operator-configured health targets. Use numeric IPs via `curl --resolve` with the intended HTTPS names and normal certificate verification. Bind each probe with `--interface 'if!wgp0'` or the slot equivalent, disable redirect following, and validate the expected status and body. Preflight with `ip route get` for the bound output path and use per-slot traffic counters in diagnostics. A recent `wg show <slot> latest-handshakes` is supporting evidence. A successful request tests the WireGuard data path, MTU and return route. Candidate probes have no dependency on switching the LAN’s resolver. Keep the benchmark destinations configurable because a single CDN or target can favor one exit. [curl manual][curl] · [WireGuard quick start][wg-quick] · [Linux routing policy reference][ip-rule]
+
+| Measurement | Initial defaults and interpretation |
+|---|---|
+| Active health | Check every 20 seconds. Count one failed round when both targets fail. After three consecutive failures on a stable uplink, mark the profile unavailable. A kernel link or route deletion also closes the forward gate directly. |
+| Candidate health | After creating the test slot, give it up to 12 seconds for initial connectivity. Require successful probes to both targets before normal promotion. Keep timings configurable. |
+| Quality sample | Interleave active and candidate small probes across the same targets. Keep failure count and median successful response time. Use loss from a repeatable sample if the destination supports ICMP. Record HTTPS timeouts separately from ICMP loss. |
+| Throughput sample | Compare the active tunnel with the best eligible challenger on one fixed HTTPS object at a time. Use measured bytes and transfer duration, with a bounded byte range, HTTP response validation and timeouts. A default cap of 32 MiB per tunnel per round gives at most 64 MiB of test payload. Reject a sample that is too short, incomplete, or affected by another large LAN transfer. Increase the cap manually for faster wired links when those samples are too short to compare. |
+| Automatic schedule | Check quality periodically and after an uplink change. Run throughput tests on demand or during explicitly configured, unmetered windows. Default to light probes on travel links. Measure protected bridge counters before starting a large test so busy periods can be deferred. |
+| Promotion | For a scheduled change, require two comparable qualifying rounds for the same challenger on the same uplink. Default to throughput mode, requiring at least 20% higher goodput and no meaningful worsening of health, failure rate or latency. Offer a call-quality mode that ranks failure rate first, then median latency, using a configurable improvement threshold. Keep the active profile on ties and hold it for at least 10 minutes after a performance switch. |
+| Emergency failover | Bypass performance thresholds and dwell time after confirmed failure. Try a recently validated standby first, then candidates ranked on the current uplink. Failed profiles get capped backoff. If both health targets fail across more than one otherwise usable VPN, treat that as a possible test-target or uplink outage. Close when no verified route remains and retry with backoff. |
+
+Tag results with an uplink generation number, slot generation, profile ID and test-target version. Increment the uplink generation on material netifd changes such as gateway, L3 device or lease address changes. Cancel stale tests and discard their results on a mismatch. Rotate through a short candidate list serially. Select the most recent confirmed profile when rebuilding after reboot and revalidate its current health. Server ranking is specific to this Slate 7, this uplink and these targets. GL.iNet advertises up to 490 Mbps WireGuard throughput for Slate 7, so verify absolute speed separately with a wired LAN client and a repeatable test. [GL.iNet Slate 7 product specifications][gl-product] · [OpenWrt procd hotplug configuration][ow-hotplug]
+
+For throughput, alternate test order between rounds and compare goodput as `8 × bytes received ÷ elapsed seconds`. Reject runs below a configurable elapsed-time floor, initially 0.5 seconds. Keep performance work cancelable so an uplink event or health failure can interrupt a candidate run. Apply a rolling byte budget in addition to the per-round cap. Use monotonic time for deadlines and sample age. TLS and WireGuard still depend on a viable system clock. Test a cold boot with an invalid clock. Keep the LAN closed if validation fails. For unattended deployment, validate a clock bootstrap path on this firmware before rollout. Start with local admin time recovery for the first test deployment. [curl manual][curl] · [WireGuard quick start][wg-quick]
+
+### SQM and acceleration
+
+Keep offloading disabled for the first implementation and hold SQM settings constant across exit comparisons. GL.iNet’s dashboard disables Network Acceleration when SQM is enabled. Hardware fast paths can bypass the Linux queue that CAKE uses. OpenWrt documents standard software flow offloading as compatible with SQM, while compatibility with GL.iNet’s distinct acceleration mode remains unverified on this build. If benchmarking an override later, use a sustained transfer to check that the configured rate holds and `tc -s qdisc show` reports the corresponding CAKE traffic. Repeat upstream kill-switch packet captures before using any acceleration option with the selector. [GL.iNet SQM][gl-sqm] · [GL.iNet hardware acceleration][gl-hw-accel] · [OpenWrt SQM][ow-sqm] · [Linux tc manual][tc-man]
+
+### Diagnostic comparison
+
+Use one wired laptop, one IPv4 test destination or a manually fixed Speedtest server, and the same time window. Start in Direct, run both fixed VPN profiles, then repeat Direct to check whether the uplink changed during the experiment. Use the same offload and QoS settings on the Slate 7 in each mode. Measure download and upload, idle and loaded latency, and loss over a longer sample than the throughput test. Record the public exit IP, active profile or uplink, and per-core CPU utilization during the test if available. Router CPU load averages alone can miss a saturated core during a short run. For a Wi-Fi repeater test, keep the laptop wired to the Slate and record the upstream Wi-Fi link separately. Speedtest automatically selects a server unless pinned. That can change the destination as the public exit changes. [Ookla server selection][ookla-server] · [GL.iNet Network Acceleration][gl-accel]
+
+| Run | Path | What it isolates |
+|---|---|---|
+| A · Upstream reference | Laptop connected to the same upstream gateway, with the Slate 7 removed from the path. Use the closest equivalent upstream connection if the Slate is repeating Wi-Fi. | Baseline for the upstream network and ISP path to that destination. |
+| B · Slate 7 Direct | Laptop wired to Slate 7 in `direct`, same upstream connection as the VPN runs. | Slate 7 forwarding, NAT, and the local and upstream link through the router. Compare against A. |
+| C · VPN Fixed A | Same Slate and uplink in `vpn-fixed us-ny-718`, using the imported profile ID. | Additional cost of the router’s WireGuard path and this Proton endpoint. Compare against B. |
+| D · VPN Fixed B | Same setup with a second profile using the same Proton options and a different endpoint. | Whether the result changes materially with the endpoint. Compare against C. |
+| E · Laptop WireGuard control | Leave the Slate in `direct` and run WireGuard on the wired laptop with a separately issued profile for the same Proton endpoint and equivalent settings. | Whether the poor result follows the server and path even when the Slate no longer terminates WireGuard. |
+| F · Tailscale Home | Same Slate and uplink in `tailscale home`. Record the home connection’s upload speed and the Tailscale transport type. | Whether the home route beats the fixed Proton profiles on the same tests. |
+| G · Tailscale EC2 | Same Slate and uplink in `tailscale ec2`. Record the AWS Region and transport type. | Whether the EC2 route improves throughput or latency at an acceptable transfer cost. |
+
+Use A through D for a first pass. Run E when both router VPN profiles are slow, or when one result needs confirmation. If A and B are both poor, the upstream path or measurement target is the first place to investigate. If A is healthy and B is poor, isolate the Slate or its links with a wired comparison and, if needed, a local `iperf3` test from a LAN client to a controlled host on the WAN side. If B and D are healthy but C is poor, suspect endpoint A or its path. If B is healthy and C and D are both poor but E is healthy on the same endpoint, focus on the Slate’s VPN processing, per-core CPU, acceleration and MTU. If C and E are both poor, the Proton endpoint, its transit path, or shared UDP/uplink conditions are still candidates. Repeat anomalous results and confirm against a second fixed destination before assigning cause.
+
+## 6. Control flow and failure recovery
+
+Run a single Go controller under `procd` with bounded respawn. Go owns configuration parsing, probe scheduling, ranking, mode transitions and recovery. A minimal OpenWrt init script starts the process. A thin netifd event hook wakes it, and the main loop coalesces events and inspects actual link state. Keep read-only status separate from commands that request changes. The service validates each request and serializes switch, import, probe and recovery operations. Packet forwarding, WireGuard encryption and the independent kill switch run in the kernel. [OpenWrt procd service management][ow-procd] · [OpenWrt procd service helpers][ow-procdsh] · [OpenWrt hotplug dispatch][ow-hotplug]
+
+### Runtime and testability
+
+Use the Go standard library for the first implementation. Keep ranking and transition decisions separate from router I/O and give the controller a replaceable command runner and monotonic clock. The real runner invokes `ip`, `wg`, `nft`, `ubus` and `curl` with argument lists, deadlines and checked results. Unit tests run on the development machine with `go test ./...` and recorded command outputs. In particular, inject failures and test that Direct → VPN closes WAN and DNS access before starting WireGuard and that failed tunnel validation leaves client forwarding blocked. Use the hardware tests in Section 7 to verify the real kernel and firewall behavior. [Go os/exec][go-exec] · [Go testing][go-testing]
+
+Go provides a self-contained deployment and has tooling for command execution, JSON, timers and tests. Rust remains an alternative if measurements show a meaningful resource constraint. Both Go and Rust need a Linux target when building on a Mac, including an Apple Silicon Mac. Go includes a managed runtime and garbage collector. Rust can have a smaller executable or lower resident memory for a given implementation, depending on its dependencies and build settings. We have no comparable measurements for this controller. Measure the Go build on the Slate before deciding whether an optimization or a runtime change is warranted. [Go target configuration][go-targets] · [Go garbage collection][go-gc] · [Rust ARM64 Linux musl target][rust-arm64]
+
+### Build and deploy
+
+Check `uname -m` and the installed firmware’s package architecture before choosing the target. For a confirmed Linux ARM64 userspace, run the following from the repo root on the Mac. Disabling cgo keeps the standard-library controller independent of the router’s C library and cross-linker. The Makefile builds the router binaries into `build/bin/`. Inspect them with `file` on the Mac. Check available overlay space, then smoke-test the binary on the exact router firmware before enabling its boot service. [Go target configuration][go-targets] · [Go cgo build configuration][go-cgo]
+
+```sh
+make
+```
+
+### Memory and failure testing
+
+- Keep a fixed recent-sample history per configured profile and a fixed recent-event history. Evict stale measurements on uplink change or profile removal. Keep the production logs in the existing bounded syslog path.
+- Allow one throughput benchmark at a time. Bound probe concurrency, command deadlines, and captured output. Cancel and reap child processes on failure or mode change. Reuse or stop timers and give any background goroutine a cancellation path.
+- Run a multi-hour test on the Slate with repeated probes, timeouts, failed connections, WAN changes, and profile switches. Compare the selector’s resident memory and peak, child-process count, and the router’s available memory before and after warm-up. Track trends and look for a plateau under repeated work. Measure with the usual router services running and include the peak during a benchmark. [Linux proc filesystem][linux-proc]
+- If measurements justify it, tune `GOMEMLIMIT` using observed headroom. Go treats it as a soft runtime target. The router’s memory budget also includes the kernel, other services and the controller’s child processes. Confirm the controller can recover from repeated failures without leaving a growing queue, retained outputs or unreaped children. [Go garbage collection][go-gc]
+- Kill the controller during Direct → Proton after the WAN guard closes, with the physical uplink connected. Verify by capture that existing and new LAN flows and LAN DNS cannot egress directly. Verify that the kernel guard remains effective while `procd` restarts the controller and while the requested protected path is being revalidated. [OpenWrt procd service management][ow-procd] · [OpenWrt firewall4 chain order][ow-fw4]
+
+| State | What the service does |
+|---|---|
+| `BLOCKED` | Keep client forwarding closed and the resolver file empty. Wait for the selected mode to have an eligible path. Keep local administration available. |
+| `ACTIVE` | Serve LAN and DNS through the effective backend. VPN Auto runs background Proton tests only while Proton is active. Direct validates the current WAN path and keeps both VPN backends down. |
+| `TESTING` | While VPN Auto uses Proton, load or recycle the other Proton slot, install its private test route, run probes and record results. Keep client steering on the current slot. A Tailscale trial uses `SWITCHING` and closes the gate while changing backends. |
+| `SWITCHING` | Close the forwarding and upstream-DNS gates, prepare the requested route and resolver, then open only the verified path for that mode. |
+| `RECOVERING` | Reconcile after failure, restart, or uplink change. VPN Auto uses the ordered Proton and Tailscale policy. A manually pinned profile or exit retries its pin. A Direct session revalidates its uplink after a link change. A daemon or router restart restores a protected mode. |
+
+### Switch between VPN profiles
+
+1. Acquire the writer lock. Confirm the candidate’s profile, slot and uplink generation. Keep the old slot intact. Record a pending transaction in RAM and retain the last confirmed profile on persistent storage.
+2. Atomically close the forward and resolver egress gates in the guard. Replace the active IPv4 route with the candidate route and update the dnsmasq servers file. The terminal unreachable rules stay installed throughout.
+3. Verify routing for a representative LAN source, the candidate’s bound probe socket, and the marked WireGuard endpoint. Check the guard and normal fw4 rules. Open the guard atomically for that slot and resolver. If route verification fails, reopen only a still-healthy previous VPN after restoring its route and DNS.
+4. Check fresh HTTPS and an uncached query against the router’s resolver. During commissioning, also confirm exit and DNS from a wired LAN client. If live verification fails, close the gate and restore the old slot only after revalidating it. With no healthy slot, leave the gate closed and the resolver upstream list empty.
+5. Write `last_confirmed_profile` with an atomic file replacement after a successful switch. Retain the previous slot briefly for rollback, then release it for subsequent tests. If the process dies mid-switch, `procd` restarts it. Startup closes the gates, checks kernel state and reconstructs from the last confirmed profile. A crash while online can leave the kernel forwarding through the last installed VPN until restart, still subject to the independent guard.
+
+Changing an exit IP can interrupt calls, TCP sessions and QUIC. Keep switching infrequent and test whether old conntrack entries delay reconnects. If cleanup is needed, target only connections associated with the relevant tunnel after testing on the exact firmware. Simultaneous netifd uplink changes cancel promotion and trigger verification of the newly selected physical route. On captive Wi-Fi, VPN mode stays offline until the router has an authorized uplink. Handle portal sign-in separately, for example from a device connected directly to the captive network when the venue supports that approach. [OpenWrt firewall state handling][ow-fw4] · [OpenWrt hotplug dispatch][ow-hotplug]
+
+### Enter and leave Direct
+
+1. On an explicit local Direct request, take the writer lock, cancel scheduled candidate work and close client forwarding and upstream DNS. Validate the physical uplink and its generation, the `wan` zone, the route, and absence of WAN admin or port-opening rules. Stop both Proton slots and Tailscale before taking measurements.
+2. Install the approved physical route in the active table and the approved Direct DNS entry. Verify route lookups for client traffic and bound DNS. Open the independent guard and fw4 Direct forwarding allowlist in the same nftables transaction, and then check fresh HTTPS and DNS. Report `DIRECT · VPN OFF` with the uplink name. If validation fails, close the gates and report `BLOCKED` with the cause.
+3. When leaving Direct, clear the guard and fw4 WAN allowlists and close WAN DNS before installing any VPN routes or DNS. Revalidate the desired VPN before opening its gate. Existing Direct flows lose WAN egress as soon as the gate closes. If the VPN cannot connect, keep clients blocked and report the reason. An old Direct state cannot reopen WAN after this transition.
+4. Reconcile a fw4 reload or an uplink change against the current mode and authorization. If the allowlists or physical path are stale, close first and revalidate. On daemon or router restart, clear Direct authorization, close forwarding and upstream DNS, and restore the last configured protected mode. Record requested and effective modes separately so `DIRECT → VPN FIXED · BLOCKED` is distinguishable from active Direct.
+
+### Local controls
+
+Proposed commands for one baseline run. Run the same client-side tests after each mode is active.
+
+```sh
+wg-selectorctl mode direct
+wg-selectorctl status
+wg-selectorctl mode vpn-fixed us-ny-718
+wg-selectorctl mode vpn-fixed second-profile-id
+wg-selectorctl mode tailscale home
+wg-selectorctl mode tailscale ec2
+wg-selectorctl mode direct
+wg-selectorctl mode vpn-auto
+```
+
+### Nice to have
+
+Add local shortcuts for **Proton A**, **Proton B**, and **Direct** after the selector passes its mode-transition tests. One shortcut should submit one authenticated mode request. The selector holds the writer lock and handles the route, DNS, and firewall changes together. In Direct, it stops the VPN backends and allows ordinary WAN access after validating the physical uplink. When leaving Direct, it blocks WAN forwarding and WAN DNS first. It opens only the chosen tunnel after validation and keeps traffic blocked if the tunnel cannot connect.
+
+An optional physical switch can map to **VPN Auto** and **Direct**. Accept Direct only from a deliberate switch movement after startup. Keep protected startup behavior even if the switch is physically left in its Direct position. If the installed firmware’s switch hook cannot distinguish a boot event from a manual movement, use local shortcuts instead.
+
+Draft shortcut mapping for the Go `wg-selectorctl` client. Each shortcut selects one mode and uses the same validated mode handler as the regular command. Replace `second-profile-id` with the ID of the second imported profile.
+
+```go
+func shortcutMode(name string) ([]string, bool) {
+	modes := map[string][]string{
+		"proton-a": {"vpn-fixed", "us-ny-718"},
+		"proton-b": {"vpn-fixed", "second-profile-id"},
+		"direct":   {"direct"},
+		"auto":     {"vpn-auto"},
+	}
+	args, ok := modes[name]
+	return args, ok
+}
+```
+
+### Settings, commands and logs
+
+| Item | Design |
+|---|---|
+| Persistent configuration | `/etc/config/wg_selector` holds managed interfaces, slots, table and mark reservations, probe targets, thresholds, budgets, timers, Direct and Tailscale policies, and the last configured protected mode. Root-only stores hold Proton credentials and Tailscale node state. A Direct session authorization lives in the running daemon and is cleared at restart. |
+| Runtime state | `/tmp/wg-selector` holds slot state, uplink generation, recent samples, the DNS servers file and a bounded diagnostic history. Reconstruct it at boot. |
+| Local commands | `wg-selectorctl status`, `import`, `probe`, `mode vpn-auto`, `mode vpn-fixed <profile-id>`, `mode tailscale <exit-id>`, `mode direct`, `pause`, and `resume`. Require local admin authorization for mutations. `pause` closes all client forwarding. `resume` restores the configured protected mode. |
+| Logging | Use `logread` via syslog and a compact status response. Record requested mode, effective mode, egress device, profile ID when applicable, state transition, reason, elapsed time, metrics, uplink generation and guard readiness. Log only safe WireGuard query fields, such as latest handshake and byte counters. |
+
+## 7. Implementation sequence and release gates
+
+| Milestone | Deliverable | Exit check |
+|---|---|---|
+| 1. Inventory and isolation | Firmware and interface inventory, rule ownership, isolated test LAN, early guard and local recovery path. | Capture shows blocked direct IPv4, IPv6 and DNS from the test client before any profile is loaded and across a reboot. SSH over wired LAN works. |
+| 2. One managed tunnel | Parser, slot setup, IPv4 policy table, fw4 zone, DNS selection and simple status. | A wired LAN client has the expected VPN exit and resolver. Forcing a tunnel failure blocks both new and existing WAN-bound traffic. |
+| 3. Two slots and manual switching | Inactive-slot provisioning, bound probes, staged promotion and rollback. | Confirm concurrent independent traffic and no WAN leak through successful switches or failed promotions. A bad candidate leaves active client traffic on the old tunnel. |
+| 4. Direct baseline | Direct config, explicit local mode control, WAN firewall gate, WAN resolver, and fixed-profile comparison. | A wired client reaches the internet through ordinary WAN NAT. Unsolicited inbound traffic remains blocked. Direct → VPN closes WAN for existing flows and a failed VPN leaves the client blocked. |
+| 5. Automatic selection | Metrics, configurable policy, dwell time, cooldown, metering, procd supervision, netifd reconciliation. | Dry-run decisions explain expected selections. Exercise congestion, all servers down, target outages and uplink changes before enabling automatic switching. |
+| 6. Tailscale exit modes | Manual home and EC2 exits, isolated transport and DNS, sequential failover and optional performance fallback. | Pass the Section 8 tests on the exact Slate 7 build before enabling automatic fallback. |
+| 7. Primary LAN rollout | Backup and offline local rollback instructions, user-selected thresholds, wired and repeater validation. | Repeat the test matrix for every enabled backend. Record the firmware build, offload state, measured baselines and Tailscale transport type. |
+
+For rollout, keep a wired admin client available and back up the existing network, firewall, DHCP and provider settings. Prove the new guard is closed before handing traffic from the vendor VPN controller to the custom one. Rollback while locally connected. Keep the guard closed while restoring the prior network and VPN settings. Verify the restored kill switch with the WAN connected only after the prior controls are back in place. Recheck the complete boot and uplink paths after firmware or VPN Dashboard updates. [GL.iNet SSH guide][gl-ssh] · [GL.iNet kill switch modes][gl-kill] · [OpenWrt firewall configuration][ow-firewall]
+
+### Verification matrix
+
+Use a wired LAN test client, an upstream capture point you control, and controlled traffic destinations. Monitor the physical upstream and both WireGuard interfaces during each test. Use the upstream capture to verify egress and compare it with the public IP reported to the LAN client. Include the guest network if enabled. In VPN modes, observed upstream packets must match the allowed control plane and encrypted tunnel endpoints. In Direct, verify expected WAN forwarding, DNS egress, and rejection of unsolicited inbound traffic.
+
+Before router testing, use sanitized fixtures to test profile parsing, including dual-stack fields, commented alternate endpoints, duplicate fields and prohibited hooks. Replay synthetic measurements with a fake clock to verify ties, dwell time, backoff, budget exhaustion, stale uplink results and failure during each switch step. Keep the policy logic independent of the command runners so those tests can verify which transition and recovery action would be selected.
+
+| Test | Expected result |
+|---|---|
+| Active download and UDP stream during inactive-slot tests | LAN stays on the current VPN exit. Candidate probe bytes appear on the intended slot. Main routing and LAN DNS remain stable. |
+| Invalid key, bad server, or stale candidate result | Candidate is rejected. The valid active tunnel continues serving the LAN. |
+| Active endpoint blackhole and active interface deletion | Health checks detect blackholing. Interface deletion immediately prevents forwarding. Existing and new connections produce no direct WAN client packets while the service recovers. |
+| Good candidate and post-switch DNS failure | A good candidate becomes the new exit. A failure in the live DNS check triggers rollback to a verified VPN or closes the guard. |
+| IPv4, IPv6, classic DNS and encrypted DNS | In a VPN mode, try new connections and existing streams, plus DNS through the router and to an outside resolver. IPv4 client internet goes only through the tunnel. LAN-triggered DNS never appears as clear WAN traffic. Distinguish the isolated Tailscale control-plane bootstrap resolver from LAN DNS. Client DNS over HTTPS uses the same protected path as other IPv4 HTTPS traffic. Forwarded IPv6 fails in every mode. |
+| Direct with the standard WAN firewall | Verify ordinary client WAN NAT, established replies, expected Direct DNS and zero WireGuard traffic after the transition. From the controlled WAN side, verify unsolicited connections to the router and a LAN test host are rejected, and WAN admin is unavailable. Confirm guest isolation and the default guest internet block. |
+| Switch from Direct to a protected mode | Keep a long-running TCP or UDP flow and a stream of fresh DNS queries open during the transition. After the gate closes, the upstream capture shows no further direct client or LAN DNS egress. Repeat with the target VPN deliberately unavailable. The client stays blocked. |
+| VPN Fixed profile outage | Block the pinned endpoint with an alternate profile available. The router retries the pinned profile and keeps client internet blocked until it recovers or the operator changes modes. |
+| Cold boot, service kill and normal firewall reload | Start captures before power-on or before the fault with a client continuously attempting traffic. Boot or daemon restart restores the last configured protected mode and allows only a verified encrypted path. In Direct, a normal firewall reload clears the fw4 Direct allowlist and reopens only after the still-authorized session has been revalidated. Local management works. |
+| Boot with an invalid clock | Certificate validation stays enabled. The service reports the failed bootstrap and keeps the guard closed until time and tunnel health are verified. |
+| Ethernet ↔ repeater and captive or absent uplink | Measure cancellation, recovery time and LAN access in each enabled mode. Stale results are discarded. The forward gate remains closed until the current mode has a verified path. |
+| High link utilization and low data budget | Candidate throughput tests defer. The data cap holds. Light health checks continue and configuration changes can be inspected locally. |
+
+### Follow-on IPv6 work
+
+Add a distinct dual-stack design after the IPv4 release passes acceptance. Determine whether Proton provides a usable routed prefix or whether the installation needs ULA plus verified IPv6 masquerading for the exported `/128`. Confirm simultaneous per-slot IPv6 addressing with Proton, then add IPv6 policy routes, DNS selection, router advertisements and both active and candidate IPv6 health checks. Test IPv6 as an inner client path separately from IPv6 as the outer WireGuard transport. The exported `::/0` and a tunnel `/128` establish the client tunnel configuration. Delivering IPv6 on the LAN requires its own address and forwarding plan. [OpenWrt firewall IPv6 masquerading options][ow-firewall] · [Proton IPv6 support][proton-ipv6]
+
+## 8. Tailscale exit nodes
+
+Tailscale adds an alternate encrypted path over the same Ethernet or Repeater uplink. Use the Slate’s GL.iNet integration to commission the exits individually. GL.iNet lists the Slate 7 as supported, documents **Applications → Tailscale → Custom Exit Nodes**, and describes LAN IP Masquerading starting in firmware v4.9. Confirm the options on the installed build. The production selector must own the Tailscale instance and the packet path. GL.iNet warns of routing conflicts with its WireGuard client, so stage the two backends sequentially under the same forwarding guard. [GL.iNet Tailscale guide][gl-ts] · [Tailscale exit nodes][ts-exit]
+
+### Provision the exits
+
+| Exit | Setup | Public IP and practical limits |
+|---|---|---|
+| `home` | Use an always-on personal device. A Mac mini works through Tailscale’s macOS exit-node setting. A Linux host is an option for higher throughput. Advertise the exit, approve it in the Tailscale admin console, and grant the Slate access. Keep the exit and home network available during travel. | Sites see the home connection’s public IP. Travel downloads have to be uploaded by the home connection, so home upload can cap performance. A long trip to home or a relay can add latency. |
+| `ec2` | Run a maintained Linux EC2 instance in a Region chosen by measurements from the travel uplink and to the services that matter. Give it deliberate internet egress, enable Linux IP forwarding, advertise it with `tailscale set --advertise-exit-node`, and approve it in the tailnet. Use a restricted security group and manage the instance over the tailnet or Systems Manager instead of exposing SSH to the internet. Test connectivity before adding a direct UDP rule. If one is warranted, use the instance’s configured Tailscale UDP port with the narrowest workable peer scope. | Sites see the instance’s AWS public IPv4 or the public IP of its configured NAT. The address may be recognizable as cloud infrastructure. Budget for compute, public IPv4 where applicable, and outbound transfer, including packets the exit sends back to the Slate. |
+
+Approve each exit explicitly. Use a dedicated Slate device identity and a restrictive tailnet grant for `autogroup:internet`, scoped to approved exit nodes where supported by the deployed policy. Keep subnet advertisement off for this internet-only design and keep inbound traffic from the tailnet to the Slate’s LAN blocked. On each exit, restrict exit-client access to local or private infrastructure that is outside the intended internet path. Store device state and enrollment credentials with root-only permissions. Keep an independent admin recovery path, especially for the EC2 node. [Tailscale exit-node provisioning][ts-configure] · [Tailscale grants and exit filtering][ts-grants] · [Tailscale firewall ports][ts-ports] · [AWS internet gateway][aws-igw] · [AWS Session Manager][aws-ssm] · [AWS EC2 pricing][aws-ec2] · [AWS VPC pricing][aws-vpc]
+
+### Selection policy
+
+1. **Proton stays first.** In VPN Auto, prefer any live Proton profile that meets the configured policy. With automatic Tailscale fallback enabled, try the approved exits in configured order only after the Proton options fail or fail the optional performance floor. Start with `home`, then `ec2`, and make that order configurable. An unavailable exit goes into bounded backoff. Manual VPN Fixed and manual Tailscale selections retain their pins.
+2. **Slow and down are separate triggers.** Initially leave performance-triggered fallback off. When enabled, require a user-defined threshold such as minimum download goodput, plus three valid below-threshold rounds on the same uplink, before a Tailscale trial. Use the same targets and sample validity criteria as Section 5. Missing tests, exhausted data budgets, and samples contaminated by LAN traffic are inconclusive. For a speed-triggered trial, promote a healthy Tailscale exit only if it meets the performance floor and improves on the last comparable Proton measurement. If the trial fails, restore a revalidated healthy Proton path and report `ACTIVE` with a degraded-quality flag. Block if no encrypted path can be verified. When Proton is down, adopt the first healthy authorized Tailscale exit without waiting for a throughput test.
+3. **Recheck Proton without cutting active calls unexpectedly.** While Tailscale is active, defer a Proton recovery trial to an explicit request or an operator-configured idle maintenance window. A trial briefly closes client egress because the two backends are exclusive. Reinstate qualifying Proton when proven, or restore the prior Tailscale exit after revalidation. Apply dwell time and backoff. Never open Direct as part of this policy.
+
+Example selector configuration after both exits pass acceptance. Resolve the symbolic names `home` and `ec2` to separately configured and verified tailnet device identities. Ship automatic fallback disabled until commissioning is complete.
+
+```uci
+config tailscale_fallback 'fallback'
+    option enabled '1'
+    list exit 'home'
+    list exit 'ec2'
+    option fallback_on_slow '0'
+```
+
+### Backend handoff and DNS
+
+Tailscale documents that an offline forced exit cuts internet access and that expired exit-node keys leave advertised routes in place but unreachable. The Slate can also lose the route itself, for example if its local daemon stops or the firewall or configuration is reloaded. An ordinary WAN route can then carry client traffic if the firewall permits it. Treat the factory Tailscale integration’s kill-switch coverage as unverified. The selector’s independent firewall guard must protect LAN traffic and LAN-triggered DNS even when the Tailscale daemon or route is absent. [Tailscale system policies][ts-system-policy] · [Tailscale exit troubleshooting][ts-troubleshoot] · [GL.iNet Tailscale guide][gl-ts] · [GL.iNet VPN kill switch modes][gl-kill]
+
+1. Under the writer lock, close client forwarding and LAN upstream DNS. Cancel candidate tests, remove the outgoing backend’s routes and DNS permissions, and confirm it has stopped. Keep the independent guard and terminal unreachable rules in place through the whole transition.
+2. On the Slate, verify a compatible kernel TUN backend with a discoverable interface such as `tailscale0`. Run one selector-owned Tailscale instance under `procd`. Disable competing GL.iNet VPN and Tailscale control for the managed path. Verify CLI support for pinned exit selection and `--accept-dns=false` so the selector retains DNS ownership. Use `--netfilter-mode=off` on the Slate for selector-owned nftables and fw4 rules, and explicitly provide equivalent forwarding and source NAT. Inspect actual rules and tables after selecting the exit and after reload. Keep client lookups constrained to the selector’s table, preserve LAN management routes, and prove the Tailscale transport itself still reaches the physical uplink without a route loop. Tailscale’s normal exit-node setup can remain in place on the home or EC2 device. [Tailscale use an exit node][ts-use] · [Tailscale CLI][ts-cli] · [Tailscale netfilter modes][ts-netfilter] · [OpenWrt firewall configuration][ow-firewall]
+3. Permit only the Tailscale daemon’s required upstream transport during bootstrap and operation. It may need outbound control and relay HTTPS, STUN, direct peer UDP, and DNS for its own coordination. Prove socket-level isolation on the exact firmware, for example with a dedicated service identity or an isolated network namespace if the installed kernel supports it. Limit these exceptions to that identity and the verified WAN. A process-scoped bootstrap resolver may resolve Tailscale infrastructure. LAN DNS, dnsmasq and benchmark traffic must never use it. A blanket WAN TCP 443 or UDP forwarding exception is incompatible with this design. Leave Tailscale disabled if the installed firmware cannot enforce the separation. [Tailscale firewall ports][ts-ports] · [Tailscale connection types][ts-connections]
+4. Verify the selected exit’s tailnet identity and route. Bind fresh IPv4 HTTPS probes to the TUN interface. Match the observed public egress with an independently verified home or EC2 address, refreshing the expectation when a dynamic home address changes. With client forwarding still closed, enable DNS egress only to the configured IPv4 resolver via the TUN and verify an uncached query through dnsmasq. Open client forwarding after those checks pass, then verify the public IP and DNS from a LAN client during commissioning. The independent guard and a restricted fw4 Tailscale zone permit only the selected LAN-to-tunnel path and tracked return traffic. Unsupported firmware behavior, probe failure, or a missing route returns the system to the closed state before another authorized path is attempted. [Tailscale use an exit node][ts-use] · [Tailscale DNS behavior][ts-dns] · [OpenWrt firewall configuration][ow-firewall]
+
+### Privacy and performance
+
+Tailscale encrypts the Slate-to-exit leg with WireGuard even over a DERP relay. The exit terminates the tunnel. Application HTTPS still protects its content through the exit to the destination, subject to the normal TLS trust model. Sites see the exit address when routing works. This hides the travel connection’s public IP from sites, while exposing a home IP associated with the household or an AWS IP associated with cloud infrastructure. Proton’s standard shared exit IP has a different privacy property. Logins, cookies, and other identifying signals still apply with any exit. The local uplink may see the VPN endpoint or relay and traffic timing. Restricting tailnet access, keeping the exit patched, and proving fail-closed DNS and IPv6 behavior are part of securing the complete path. [Tailscale encryption][ts-encryption] · [Tailscale exit nodes][ts-exit] · [Proton shared and dedicated IP comparison][proton-shared]
+
+Performance depends on routing, available bandwidth and the router’s CPU. Use `tailscale status` or `tailscale ping` to record direct, peer-relay, or DERP transport under load. A direct path usually has lower latency and higher throughput than a relayed path. Tailscale recommends Linux for exit-node performance, and documents userspace forwarding on macOS. EC2 can beat a congested Proton endpoint when the Region and path are a good fit. Both home and EC2 can be slower if the route is long, a relay is used, or the Slate is the bottleneck. Use the wired-client comparisons in Section 5 and log exit identity, transport type, goodput, idle and loaded latency, and loss. [Tailscale connection types][ts-connections] · [Tailscale performance guidance][ts-performance] · [Tailscale exit troubleshooting][ts-troubleshoot]
+
+### Tailscale release tests
+
+| Condition | Acceptance result |
+|---|---|
+| Both exits commissioned | Client reports the expected home or EC2 public IPv4. Fresh client DNS goes through the selected TUN. IPv6 forwarding remains blocked. No unsolicited tailnet access to the Slate LAN. |
+| Exit offline, expired, or revoked and both exits unavailable | Egress closes for existing and new client flows. VPN Auto tries only the next authorized encrypted exit. The manual mode stays pinned. With no encrypted path, the client stays blocked. |
+| Proton healthy, degraded, then recovered | Healthy qualifying Proton wins. Only repeated valid poor samples trigger an enabled performance trial. Failed speed trials restore a verified Proton path if available. Controlled recovery restores qualifying Proton without any direct WAN fallback. |
+| Backend switch, boot, daemon kill, firewall reload, repeater change | Capture upstream continuously. Only approved bootstrap and encrypted traffic appears when a protected mode is requested. Generate uncached DNS and HTTPS from the router and LAN to prove they cannot borrow the daemon transport exception. LAN management stays reachable. |
+| Direct and relayed sessions | Record the transport and remeasure on fixed targets. Relayed traffic still meets the privacy checks. Record the performance and decide whether it meets the operator’s acceptance floor. |
+
+## References
+
+- [OpenWrt network configuration][ow-network], [netifd routing rules][ow-iprules], [WireGuard examples][ow-wg], and [OpenWrt package documentation on `AllowedIPs`][ow-shunt].
+- [OpenWrt firewall zones and includes][ow-firewall], [OpenWrt default firewall configuration][ow-fw-default], [firewall4 rule order][ow-fw4], [firewall4 include positions][ow-includes], and [Netfilter flowtables][flowtable].
+- [OpenWrt DHCP and DNS examples][ow-dns], [dnsmasq manual][dnsmasq], [OpenWrt procd][ow-procd], [procd service helpers][ow-procdsh], and [OpenWrt hotplug dispatch][ow-hotplug].
+- [GL.iNet firmware matrix][gl-fw], [Slate 7 manual][gl-slate], [Slate 7 specifications][gl-product], [VPN Dashboard][gl-vpn], [kill switch modes][gl-kill], [network acceleration][gl-accel], and [SSH setup][gl-ssh].
+- [Proton router profile downloads][proton-conf], [Proton OpenWrt setup][proton-ow], [Proton IPv6 support][proton-ipv6], and [Proton Moderate NAT][proton-nat].
+- [WireGuard routing and marks][wg-routing], [WireGuard quick start][wg-quick], [Linux `ip rule`][ip-rule], and [curl manual][curl].
+- [Ookla server selection][ookla-server].
+- [GL.iNet Tailscale integration][gl-ts], [Tailscale exit nodes][ts-exit], [exit provisioning][ts-configure], [client setup][ts-use], [grants and exit filtering][ts-grants], [DNS][ts-dns], and [netfilter modes][ts-netfilter].
+- [Tailscale encryption][ts-encryption], [connection types][ts-connections], [firewall ports][ts-ports], [performance][ts-performance], [exit troubleshooting][ts-troubleshoot], and [Proton shared and dedicated IPs][proton-shared].
+- [AWS internet gateway][aws-igw], [Session Manager][aws-ssm], [EC2 on-demand pricing][aws-ec2], and [VPC pricing][aws-vpc].
+- User-supplied `AsusWRTUS-NY-718.conf`, read for the field mapping in section 3.
+
+[ow-network]: https://openwrt.org/docs/guide-user/network/network_configuration
+[ow-package-compat]: https://openwrt.org/ko/faq/cannot_satisfy_dependencies
+[ow-selector]: https://firmware-selector.openwrt.org/
+[ow-sqm]: https://openwrt.org/docs/guide-user/network/traffic-shaping/sqm
+[ow-iprules]: https://git.openwrt.org/web/tree/docs/uci_net.txt
+[ow-wg]: https://openwrt.org/docs/guide-user/services/vpn/wireguard/extras
+[ow-shunt]: https://git.openwrt.org/feed/packages/tree/net/shunt/README.md
+[ow-firewall]: https://openwrt.org/docs/guide-user/firewall/firewall_configuration
+[ow-fw4]: https://github.com/openwrt/firewall4/blob/master/root/usr/share/firewall4/templates/ruleset.uc
+[ow-fw-default]: https://lxr.openwrt.org/source/firewall4/root/etc/config/firewall
+[ow-includes]: https://github.com/openwrt/firewall4/blob/master/root/usr/share/nftables.d/README
+[ow-dns]: https://openwrt.org/docs/guide-user/base-system/dhcp_configuration
+[ow-procd]: https://git.openwrt.org/project/procd/tree/README.md
+[ow-procdsh]: https://git.openwrt.org/openwrt/openwrt/tree/?path=package%2Fsystem%2Fprocd%2Ffiles%2Fprocd.sh
+[ow-hotplug]: https://git.openwrt.org/openwrt/openwrt/tree/?path=package%2Fsystem%2Fprocd%2Ffiles%2Fhotplug.json
+[gl-fw]: https://www.gl-inet.com/pages/firmware-versions
+[gl-slate]: https://docs.gl-inet.com/router/en/4/user_guide/gl-be3600/
+[gl-luci]: https://docs.gl-inet.com/router/en/4/interface_guide/advanced_settings/
+[gl-repeater]: https://docs.gl-inet.com/router/en/4/interface_guide/internet_repeater/
+[gl-sqm]: https://docs.gl-inet.com/router/en/4/interface_guide/sqm/
+[gl-hw-accel]: https://docs.gl-inet.com/router/en/4/interface_guide/hardware_acceleration/
+[community-slate]: https://github.com/fivefold3/openwrt-gl-be3600
+[gl-product]: https://www.gl-inet.com/products/gl-be3600
+[gl-accel]: https://docs.gl-inet.com/router/en/4/interface_guide/network_acceleration/
+[gl-vpn]: https://docs.gl-inet.com/router/en/4/interface_guide/vpn_dashboard/
+[gl-kill]: https://docs.gl-inet.com/router/en/4/faq/block_non_vpn_traffic/
+[gl-ssh]: https://docs.gl-inet.com/router/en/4/tutorials/ssh_log_in_to_the_router/
+[proton-conf]: https://protonvpn.com/support/wireguard-configurations
+[proton-ow]: https://protonvpn.com/support/openwrt-wireguard
+[proton-ipv6]: https://protonvpn.com/support/prevent-ipv6-vpn-leaks
+[proton-nat]: https://protonvpn.com/support/moderate-nat
+[wg-routing]: https://www.wireguard.com/netns/
+[wg-quick]: https://www.wireguard.com/quickstart/
+[ip-rule]: https://www.man7.org/linux/man-pages/man8/ip-rule.8.html
+[curl]: https://curl.se/docs/manpage.html
+[dnsmasq]: https://thekelleys.org.uk/dnsmasq/docs/dnsmasq-man.html
+[flowtable]: https://wiki.netfilter.org/wiki-nftables/index.php/Flowtables
+[ookla-server]: https://s1.ooklaserver.org/help/guides/what-does-changing-the-speedtest-server-do
+[gl-ts]: https://docs.gl-inet.com/router/en/4/interface_guide/tailscale/
+[ts-exit]: https://tailscale.com/docs/features/exit-nodes
+[ts-configure]: https://tailscale.com/docs/features/exit-nodes/configure
+[ts-use]: https://tailscale.com/docs/features/exit-nodes/use?tab=linux
+[ts-cli]: https://tailscale.com/docs/reference/tailscale-cli
+[ts-grants]: https://tailscale.com/docs/features/access-control/grants/grants-via
+[ts-dns]: https://tailscale.com/docs/reference/dns-in-tailscale
+[ts-netfilter]: https://tailscale.com/docs/reference/netfilter-modes
+[ts-encryption]: https://tailscale.com/docs/concepts/tailscale-encryption
+[ts-connections]: https://tailscale.com/docs/reference/connection-types
+[ts-ports]: https://tailscale.com/docs/reference/faq/firewall-ports
+[ts-performance]: https://tailscale.com/docs/reference/best-practices/performance
+[ts-troubleshoot]: https://tailscale.com/docs/features/exit-nodes/troubleshooting
+[ts-system-policy]: https://tailscale.com/docs/features/tailscale-system-policies
+[proton-shared]: https://proton.me/business/vpn/dedicated-ip
+[aws-igw]: https://docs.aws.amazon.com/vpc/latest/userguide/VPC_Internet_Gateway.html
+[aws-ssm]: https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html
+[aws-ec2]: https://aws.amazon.com/ec2/pricing/on-demand/
+[aws-vpc]: https://aws.amazon.com/vpc/pricing/
+[tc-man]: https://www.linuxman7.org/linux/man-pages/man8/tc.8.html
+[go-exec]: https://pkg.go.dev/os/exec
+[go-testing]: https://pkg.go.dev/testing
+[go-targets]: https://go.dev/doc/install/source
+[go-cgo]: https://go.dev/src/cmd/cgo/doc.go
+[go-gc]: https://go.dev/doc/gc-guide
+[rust-arm64]: https://doc.rust-lang.org/rustc/platform-support/aarch64-unknown-linux-musl.html
+[linux-proc]: https://docs.kernel.org/filesystems/proc.html
