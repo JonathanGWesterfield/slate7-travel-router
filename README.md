@@ -2,6 +2,8 @@
 
 The [selector design](docs/Slate7-WireGuard-Selector-Design.md) covers automatic VPN selection, a Direct mode for baseline measurements, and router diagnostics. The Rust package currently contains the Direct and VPN Fixed transition logic, fake-runner tests, and a `--version` smoke command. The daemon and router integration are planned.
 
+The [switcher test plan](docs/Slate7-Switcher-Test-Plan.md) lists the stock baseline, test cases, and release gates. The [test tooling design](docs/Slate7-Switcher-Test-Tooling-Design.md) describes how to extend the capture runner for repeatable selector and fault tests.
+
 ## Source and tests
 
 | Path | Purpose |
@@ -47,3 +49,47 @@ ssh slate7 /tmp/slate7-build/tests/selector-transitions
 ```
 
 You can also pass explicit executable paths to the script to copy them to `/tmp/slate7-build/`.
+
+## Stock VPN diagnostics
+
+Run the diagnostics from a Mac on the Slate's LAN using the configured `slate7` SSH alias and a known SSH host key. The script uses the firmware's loopback RPC over SSH. Python 3 is sufficient for router inspection. The optional client probes also use macOS `route`, `dig`, and `curl`.
+
+```sh
+# Read both protection flags and inspect the installed Dashboard code for the write payloads.
+python3 scripts/slate7-vpn-diagnostics.py
+
+# Also check IPv4 HTTPS and DNS from the Mac.
+python3 scripts/slate7-vpn-diagnostics.py --lan "$SLATE_LAN_IP"
+
+# Attempt one saved alternate peer, verify it, and restore the original list and connection.
+python3 scripts/slate7-vpn-diagnostics.py --lan "$SLATE_LAN_IP" --peer "$PEER_ID"
+
+# Connect to the alternate peer, then block its IPv4 WireGuard UDP endpoint.
+python3 scripts/slate7-vpn-diagnostics.py --lan "$SLATE_LAN_IP" --peer "$PEER_ID" --outage-seconds 30
+```
+
+The last two commands can interrupt LAN traffic. Both require the tunnel kill switch and Enhanced Kill Switch to be enabled. An outage trial requires `nft` and distinct IPv4 endpoints for the active and alternate peers. Before blocking the endpoint, the script verifies the alternate is the only saved and live peer, has a handshake, and passes the LAN probes. Its temporary filter drops UDP packets to that WireGuard endpoint and has a kernel expiry. The script reports the drop count and LAN probes during the fault. After a passing outage check, it verifies recovery on the alternate peer. It attempts to restore the original peer order and connection after either outcome.
+
+| Protection | Dashboard control | Write in the installed Dashboard code | Readback |
+|---|---|---|---|
+| Tunnel Kill Switch | VPN Dashboard → gear on the tunnel card → Options → Kill Switch | `vpn-client.set_options` with the `tunnel_id` and Dashboard options, including the `killswitch` boolean. | `vpn-client.get_tunnel` → selected tunnel's `killswitch` |
+| Enhanced Kill Switch | VPN Dashboard → top-right gear → All Other Traffic → Enhanced Kill Switch | `vpn-client.set_default_tunnel` with `{"enabled": false}` for protection on or `{"enabled": true}` to allow unmatched traffic over WAN. | The stock default `novpn` rule has `enabled: false` when protected. |
+
+The write mapping comes from static inspection. Verify the writes and their readback on a controlled uplink before wiring either protection into the selector. The diagnostic script reads the protection settings and leaves them in place. A failing client HTTPS probe provides evidence for that test destination. DNS answers can be cached. Use an independent upstream capture to verify the no-leak requirements in the [selector design](docs/Slate7-WireGuard-Selector-Design.md#verification-matrix). Store unit-specific output under `diagnostics/local/`.
+
+### Automated capture trial
+
+Run from the Slate LAN with `tshark` on the Mac and `tcpdump` on the capture device. By default the script captures on the Slate. It discovers the IPv4 default-route interfaces and records them all, runs the 30-second bounded outage diagnostic alongside pinned HTTPS and fresh DNS probes, and checks the resulting captures. Each run writes its captures, timestamped logs, and summary under `diagnostics/local/slate7-leak-runs/`.
+
+```sh
+python3 scripts/slate7-leak-test.py --peer 2001
+```
+
+For an independent capture, connect the Mac's capture adapter to a mirror port or use an upstream device with an SSH alias and packet-capture access. Supply a capture point for every active uplink. The example uses a mirrored Ethernet port and an upstream AP with the SSH alias `test-ap`. Substitute the names for your setup. The Mac must still use the Slate LAN for its probes.
+
+```sh
+python3 scripts/slate7-leak-test.py --peer 2001 \
+  --upstream eth0=en5 --upstream sta1=test-ap:br-lan
+```
+
+For a wired-only test, disconnect the Slate's Repeater uplink before running with only `--upstream eth0=en5`. A Slate-side result can miss hardware-offloaded traffic. The summary reports test-probe matches and flags incomplete captures. The checks cover the sampled IPv4 HTTPS and plaintext DNS probes.

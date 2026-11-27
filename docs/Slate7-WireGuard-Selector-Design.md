@@ -327,6 +327,8 @@ Use the imported profile IDs in the shortcut configuration. These are example ma
 
 ## 7. Implementation sequence and release gates
 
+Use the [switcher test plan](Slate7-Switcher-Test-Plan.md) to run the cases and record release evidence. The [test tooling design](Slate7-Switcher-Test-Tooling-Design.md) describes the capture harness, probe traffic, and fault injectors.
+
 For each milestone, first write down the expected behavior and settle the design decisions that affect it. Describe the success path, failure and recovery paths, and observable acceptance criteria. Then write the corresponding host tests and prepare the Slate 7 fault-injection and capture procedure. Implement the behavior and verify it against those criteria. Pass the router gates on an isolated test LAN before enabling the feature on the primary LAN.
 
 | Milestone | Deliverable | Exit check |
@@ -347,7 +349,9 @@ For rollout, keep a wired admin client available and back up the existing networ
 
 Use two saved Proton profiles in the existing Dashboard tunnel. Record its traffic scope, current profile, and kill switch settings. For the protected test, turn on the tunnel Kill Switch and Enhanced Kill Switch under **All Other Traffic** where available. Select A alone, then B alone, then A again on the same uplink. From a wired LAN client with traffic in flight, record the last successful probe on A, the first successful new connection and fresh DNS query on B, and the observed exit. Record established-flow behavior separately from the time new connections can resume. [GL.iNet VPN Dashboard][gl-vpn] · [GL.iNet kill switch modes][gl-kill]
 
-Repeat with only B selected and its endpoint unavailable on a controlled uplink. Capture continuously on the physical upstream through failure and recovery. The acceptance criteria are zero clear client internet traffic or LAN-triggered upstream DNS, continued wired admin access, and recovery only through a working VPN profile. Record the recovery times before deciding whether stock switching is fast enough. The selector can use the verified stock switch for each individual profile selection while it makes decisions from its own ranking.
+The installed Dashboard calls `vpn-client.set_options` with a `killswitch` boolean among its tunnel options. It calls `vpn-client.set_default_tunnel` with `{"enabled": false}` to enable Enhanced Kill Switch. `{"enabled": true}` allows unmatched traffic over WAN. The effects of both writes still need verification on a controlled uplink. Profile-switch diagnostics keep both protections enabled and check the stock profile file and runtime peer before applying an endpoint fault.
+
+On a controlled uplink, test a switch to B while B is unreachable and an outage after B has connected as the sole peer. The diagnostic script injects the second fault after verifying B is connected. Capture continuously on the physical upstream through failure and recovery. The acceptance criteria are zero clear client internet traffic or LAN-triggered upstream DNS, continued wired admin access, and recovery only through a working VPN profile. Record the recovery times before deciding whether stock switching is fast enough. The selector can use the verified stock switch for each individual profile selection while it makes decisions from its own ranking.
 
 If these checks pass, keep GL.iNet in charge of manual switching and verify the authenticated profile selection action used by the Dashboard on this build. The shortcut should request the saved profile, observe effective status, and report success after a real connectivity check. If the stock path fails an acceptance criterion, document the observed failure and design the smallest fix that satisfies it. The [custom transition contract](#custom-transition-contract-startup-to-one-pinned-vpn) applies to a selector-managed path.
 
