@@ -188,7 +188,7 @@ Confirm `aarch64` on the Slate 7. Use rustup with the toolchain and `aarch64-unk
 ```sh
 cargo test
 cargo build --locked --release --target aarch64-unknown-linux-musl
-cargo test --locked --release --target aarch64-unknown-linux-musl --no-run --lib
+cargo test --locked --release --target aarch64-unknown-linux-musl --no-run --test selector-transitions
 ```
 
 Start with a size-oriented Cargo release profile using `opt-level = "s"`, `lto = true`, one codegen unit, `panic = "abort"`, and `strip = "symbols"`. Treat a panic as a process failure. Recovery starts from the independent guard and verified router state, so cleanup of a failed transition must also work after a restart. [Cargo release profiles][cargo-profiles]

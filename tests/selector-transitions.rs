@@ -1,4 +1,10 @@
-use super::*;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use wg_selector::selector::{
+    Action, ActionFailure, CommandContext, CommandError, CommandRunner, Controller, Selection,
+    State, Status, TransitionError,
+};
 
 const PROFILE: &str = "us-ny-718";
 
@@ -16,13 +22,15 @@ struct Invocation {
 }
 
 #[derive(Default)]
-struct FakeRunner<'a> {
+struct FakeRouter<'a> {
     calls: Vec<Invocation>,
     allowed: Egress,
     upstream_dns: Option<Selection>,
     fail_at: Option<Action>,
     cancel_during_live_check: Option<&'a AtomicBool>,
 }
+
+struct FakeRunner<'a>(&'a RefCell<FakeRouter<'a>>);
 
 impl CommandRunner for FakeRunner<'_> {
     fn run(
@@ -32,27 +40,29 @@ impl CommandRunner for FakeRunner<'_> {
         target: &Selection,
     ) -> Result<(), CommandError> {
         context.check()?;
-        self.calls.push(Invocation {
+        let mut router = self.0.borrow_mut();
+        let invocation = Invocation {
             action,
             target: target.clone(),
-            before: self.allowed.clone(),
-            upstream_dns: self.upstream_dns.clone(),
-        });
-        if self.fail_at == Some(action) {
+            before: router.allowed.clone(),
+            upstream_dns: router.upstream_dns.clone(),
+        };
+        router.calls.push(invocation);
+        if router.fail_at == Some(action) {
             return Err(CommandError::Failed("injected failure".into()));
         }
         match action {
-            Action::CloseEgress => self.allowed = Egress::default(),
-            Action::ClearDns => self.upstream_dns = None,
-            Action::PreparePath => self.upstream_dns = Some(target.clone()),
+            Action::CloseEgress => router.allowed = Egress::default(),
+            Action::ClearDns => router.upstream_dns = None,
+            Action::PreparePath => router.upstream_dns = Some(target.clone()),
             Action::OpenEgress => {
-                self.allowed = Egress {
+                router.allowed = Egress {
                     forwarding: Some(target.clone()),
                     dns: Some(target.clone()),
                 };
             }
             Action::VerifyLivePath => {
-                if let Some(flag) = self.cancel_during_live_check {
+                if let Some(flag) = router.cancel_during_live_check {
                     flag.store(true, Ordering::Relaxed);
                 }
             }
@@ -62,11 +72,12 @@ impl CommandRunner for FakeRunner<'_> {
     }
 }
 
-fn start_in_direct<'a>() -> Controller<FakeRunner<'a>> {
-    let mut controller = Controller::new(FakeRunner::default());
+fn start_in_direct<'a>(router: &'a RefCell<FakeRouter<'a>>) -> Controller<FakeRunner<'a>> {
+    let mut controller = Controller::new(FakeRunner(router));
     controller.enter_direct(&AtomicBool::new(false)).unwrap();
+    let mut router = router.borrow_mut();
     assert_actions(
-        &controller,
+        &router.calls,
         &[
             Action::CloseEgress,
             Action::ClearDns,
@@ -77,44 +88,35 @@ fn start_in_direct<'a>() -> Controller<FakeRunner<'a>> {
             Action::VerifyLivePath,
         ],
     );
-    assert_eq!(
-        controller.runner.allowed.forwarding,
-        Some(Selection::Direct)
-    );
-    assert_eq!(controller.runner.allowed.dns, Some(Selection::Direct));
-    controller.runner.calls.clear();
+    assert_eq!(router.allowed.forwarding, Some(Selection::Direct));
+    assert_eq!(router.allowed.dns, Some(Selection::Direct));
+    router.calls.clear();
     controller
 }
 
-fn assert_actions(controller: &Controller<FakeRunner<'_>>, expected: &[Action]) {
-    let actual: Vec<_> = controller
-        .runner
-        .calls
-        .iter()
-        .map(|call| call.action)
-        .collect();
+fn assert_actions(calls: &[Invocation], expected: &[Action]) {
+    let actual: Vec<_> = calls.iter().map(|call| call.action).collect();
     assert_eq!(actual, expected);
 }
 
-fn assert_blocked(controller: &Controller<FakeRunner<'_>>) {
-    assert_eq!(
-        controller.status().requested,
-        Some(Selection::VpnFixed(PROFILE.into()))
-    );
-    assert_eq!(controller.status().effective, None);
-    assert_eq!(controller.status().state, State::Blocked);
-    assert_eq!(controller.runner.allowed, Egress::default());
-    assert_eq!(controller.runner.upstream_dns, None);
+fn assert_blocked(status: &Status, router: &FakeRouter<'_>) {
+    assert_eq!(status.requested, Some(Selection::VpnFixed(PROFILE.into())));
+    assert_eq!(status.effective, None);
+    assert_eq!(status.state, State::Blocked);
+    assert_eq!(router.allowed, Egress::default());
+    assert_eq!(router.upstream_dns, None);
 }
 
 #[test]
 fn direct_to_vpn_closes_wan_and_dns_before_starting_tunnel() {
-    let mut controller = start_in_direct();
+    let router = RefCell::new(FakeRouter::default());
+    let mut controller = start_in_direct(&router);
     controller
         .select_vpn_fixed(PROFILE, &AtomicBool::new(false))
         .unwrap();
+    let router = router.borrow();
     assert_actions(
-        &controller,
+        &router.calls,
         &[
             Action::CloseEgress,
             Action::ClearDns,
@@ -125,15 +127,15 @@ fn direct_to_vpn_closes_wan_and_dns_before_starting_tunnel() {
             Action::VerifyLivePath,
         ],
     );
-    for call in &controller.runner.calls[1..6] {
+    for call in &router.calls[1..6] {
         assert_eq!(call.before, Egress::default(), "before {:?}", call.action);
     }
     let target = Selection::VpnFixed(PROFILE.into());
-    let start = &controller.runner.calls[2];
+    let start = &router.calls[2];
     assert_eq!(start.target, target);
     assert_eq!(start.upstream_dns, None);
-    assert_eq!(controller.runner.allowed.forwarding.as_ref(), Some(&target));
-    assert_eq!(controller.runner.allowed.dns.as_ref(), Some(&target));
+    assert_eq!(router.allowed.forwarding.as_ref(), Some(&target));
+    assert_eq!(router.allowed.dns.as_ref(), Some(&target));
     assert_eq!(controller.status().requested.as_ref(), Some(&target));
     assert_eq!(controller.status().effective, Some(target));
     assert_eq!(controller.status().state, State::Active);
@@ -142,8 +144,9 @@ fn direct_to_vpn_closes_wan_and_dns_before_starting_tunnel() {
 #[test]
 fn failed_tunnel_leaves_direct_blocked() {
     for failed_action in [Action::StartWireGuard, Action::VerifyPath] {
-        let mut controller = start_in_direct();
-        controller.runner.fail_at = Some(failed_action);
+        let router = RefCell::new(FakeRouter::default());
+        let mut controller = start_in_direct(&router);
+        router.borrow_mut().fail_at = Some(failed_action);
         let error = controller
             .select_vpn_fixed(PROFILE, &AtomicBool::new(false))
             .unwrap_err();
@@ -163,15 +166,17 @@ fn failed_tunnel_leaves_direct_blocked() {
             expected.extend([Action::PreparePath, Action::VerifyPath]);
         }
         expected.extend([Action::CloseEgress, Action::ClearDns]);
-        assert_actions(&controller, &expected);
-        assert_blocked(&controller);
+        let router = router.borrow();
+        assert_actions(&router.calls, &expected);
+        assert_blocked(controller.status(), &router);
     }
 }
 
 #[test]
 fn guard_closure_failure_prevents_tunnel_start() {
-    let mut controller = start_in_direct();
-    controller.runner.fail_at = Some(Action::CloseEgress);
+    let router = RefCell::new(FakeRouter::default());
+    let mut controller = start_in_direct(&router);
+    router.borrow_mut().fail_at = Some(Action::CloseEgress);
     let error = controller
         .select_vpn_fixed(PROFILE, &AtomicBool::new(false))
         .unwrap_err();
@@ -189,7 +194,7 @@ fn guard_closure_failure_prevents_tunnel_start() {
         ]),
     );
     assert_actions(
-        &controller,
+        &router.borrow().calls,
         &[Action::CloseEgress, Action::CloseEgress, Action::ClearDns],
     );
     assert_eq!(controller.status().state, State::Unverified);
@@ -199,8 +204,9 @@ fn guard_closure_failure_prevents_tunnel_start() {
 #[test]
 fn canceled_live_verification_closes_egress() {
     let canceled = AtomicBool::new(false);
-    let mut controller = start_in_direct();
-    controller.runner.cancel_during_live_check = Some(&canceled);
+    let router = RefCell::new(FakeRouter::default());
+    let mut controller = start_in_direct(&router);
+    router.borrow_mut().cancel_during_live_check = Some(&canceled);
     let error = controller.select_vpn_fixed(PROFILE, &canceled).unwrap_err();
     assert_eq!(
         error,
@@ -209,8 +215,9 @@ fn canceled_live_verification_closes_egress() {
             cause: CommandError::Canceled,
         }]),
     );
+    let router = router.borrow();
     assert_actions(
-        &controller,
+        &router.calls,
         &[
             Action::CloseEgress,
             Action::ClearDns,
@@ -223,5 +230,5 @@ fn canceled_live_verification_closes_egress() {
             Action::ClearDns,
         ],
     );
-    assert_blocked(&controller);
+    assert_blocked(controller.status(), &router);
 }

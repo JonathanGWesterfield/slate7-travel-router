@@ -196,6 +196,3 @@ impl<R: CommandRunner> Controller<R> {
         result.map_err(|cause| ActionFailure { action, cause })
     }
 }
-
-#[cfg(test)]
-mod tests;

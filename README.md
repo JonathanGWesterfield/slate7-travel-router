@@ -2,6 +2,15 @@
 
 The [selector design](docs/Slate7-WireGuard-Selector-Design.md) covers automatic VPN selection, a Direct mode for baseline measurements, and router diagnostics. The Rust package currently contains the Direct and VPN Fixed transition logic, fake-runner tests, and a `--version` smoke command. The daemon and router integration are planned.
 
+## Source and tests
+
+| Path | Purpose |
+|---|---|
+| [`src/main.rs`](src/main.rs) | Executable entry point. |
+| [`src/lib.rs`](src/lib.rs) | Exports the selector module. |
+| [`src/selector.rs`](src/selector.rs) | Controller and mode transitions. |
+| [`tests/selector-transitions.rs`](tests/selector-transitions.rs) | Transition tests using a fake router. |
+
 ## Build and test
 
 Use the Rust toolchain managed by [rustup](https://rustup.rs/). The repo's `rust-toolchain.toml` pins the toolchain and declares the Linux ARM64 musl target. For cross-building from macOS, put `aarch64-linux-musl-gcc` on `PATH`. Set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER` if you use a different path or a compatible linker with another name.
@@ -13,7 +22,7 @@ Run these commands from the repo root. Cargo uses your Mac as the default target
 | `cargo test` | Run the transition tests on the Mac. |
 | `cargo build` | Build a debug executable for the Mac. |
 | `cargo build --locked --release --target aarch64-unknown-linux-musl` | Build the static ARM64 release executable at `target/aarch64-unknown-linux-musl/release/wg-selector`. |
-| `cargo test --locked --release --target aarch64-unknown-linux-musl --no-run --lib` | Cross-build the selector test executable and print its path. |
+| `cargo test --locked --release --target aarch64-unknown-linux-musl --no-run --test selector-transitions` | Cross-build the selector test executable and print its path. |
 | `cargo clean` | Remove Cargo build artifacts. |
 
 Append `--bin NAME` or `--example NAME` to select a specific binary or Cargo example.
@@ -28,6 +37,11 @@ cargo build --locked --release --target aarch64-unknown-linux-musl
 ssh slate7 /tmp/slate7-build/wg-selector --version
 ```
 
-To run the transition tests on the router, pass the executable path printed by the `cargo test --no-run` cross-build command above to `./scripts/sync-build.sh`. Then run that filename under `/tmp/slate7-build/` over SSH. These tests use a fake runner and can run without changing router configuration.
+Use `--tests` to cross-build `tests/selector-transitions.rs` and sync its executable to `/tmp/slate7-build/tests/selector-transitions`. This option uses `jq` on the Mac to read Cargo's artifact path. The tests use a fake runner and can run without changing router configuration.
 
-The Go prototype and its Makefile are available for reference while the Rust build is validated on the router.
+```sh
+./scripts/sync-build.sh --tests
+ssh slate7 /tmp/slate7-build/tests/selector-transitions
+```
+
+You can also pass explicit executable paths to the script to copy them to `/tmp/slate7-build/`.
