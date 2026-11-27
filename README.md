@@ -1,20 +1,33 @@
-# slate7-travel-router
-Repo to hold my scripts for my travel router. Should hold stuff like my auto VPN switch, direct connection switch and other scripts to help me diagnose issues
+# Slate 7 travel router
 
-## Cross-compile for the Slate 7
+The [selector design](docs/Slate7-WireGuard-Selector-Design.md) covers automatic VPN selection, a Direct mode for baseline measurements, and router diagnostics. The Rust package currently contains the Direct and VPN Fixed transition logic, fake-runner tests, and a `--version` smoke command. The daemon and router integration are planned.
 
-Use GNU Make and Go 1.22 or later on your development machine. Run these commands from the repo root.
+## Build and test
+
+Use the Rust toolchain managed by [rustup](https://rustup.rs/). The repo's `rust-toolchain.toml` pins the toolchain and declares the Linux ARM64 musl target. For cross-building from macOS, put `aarch64-linux-musl-gcc` on `PATH`. Set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER` if you use a different path or a compatible linker with another name.
+
+Run these commands from the repo root. Cargo uses your Mac as the default target. Select the Slate 7 target when building for deployment.
+
+| Command | Result |
+|---|---|
+| `cargo test` | Run the transition tests on the Mac. |
+| `cargo build` | Build a debug executable for the Mac. |
+| `cargo build --locked --release --target aarch64-unknown-linux-musl` | Build the static ARM64 release executable at `target/aarch64-unknown-linux-musl/release/wg-selector`. |
+| `cargo test --locked --release --target aarch64-unknown-linux-musl --no-run --lib` | Cross-build the selector test executable and print its path. |
+| `cargo clean` | Remove Cargo build artifacts. |
+
+Append `--bin NAME` or `--example NAME` to select a specific binary or Cargo example.
+
+## Smoke-test on the Slate 7
+
+The sync script uses the `slate7` SSH alias and requires `rsync` on both machines. It copies the release binary to `/tmp/slate7-build/` by default. `CARGO_TARGET_DIR` can override the local Cargo output directory.
 
 ```sh
-make                                        # Build build/bin/hello-world for the router
-make build FILE=src/cmd/hello-world/main.go  # Build just this file to build/adhoc/main
-make build FILE=src/cmd/hello-world          # Build the command to build/adhoc/hello-world
-make test                                   # Build build/test/selector.test for the router
-go test ./...                               # Run the unit tests on your development machine
+cargo build --locked --release --target aarch64-unknown-linux-musl
+./scripts/sync-build.sh
+ssh slate7 /tmp/slate7-build/wg-selector --version
 ```
 
-The build targets Linux ARM64 with cgo disabled. The `all` target in the [Makefile](Makefile) lists the default binaries in `build/bin/`. Add each new binary there and give it a build rule. Run `make clean` to clear generated outputs when you remove or rename a binary.
+To run the transition tests on the router, pass the executable path printed by the `cargo test --no-run` cross-build command above to `./scripts/sync-build.sh`. Then run that filename under `/tmp/slate7-build/` over SSH. These tests use a fake runner and can run without changing router configuration.
 
-For one-off builds, pass a file with `package main` and a `main` function. Pass the containing directory when the command needs other Go files in that package. Paths can be absolute or relative to your current directory.
-
-Run `go run ./src/cmd/hello-world` to try the smoke test on your development machine. To try the cross-compiled build, copy `build/bin/hello-world` to the Slate 7 and run it there. You can also copy `build/test/selector.test` to the router and run it with `-test.v`.
+The Go prototype and its Makefile are available for reference while the Rust build is validated on the router.

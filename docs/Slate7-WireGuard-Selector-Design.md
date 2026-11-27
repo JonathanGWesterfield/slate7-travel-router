@@ -1,10 +1,12 @@
 # WireGuard VPN selector for the GL.iNet Slate 7
 
-Software design and implementation plan · 26 November 2026
+Software design and implementation plan · 27 November 2026
 
 ## 1. Design decision
 
 Run a small OpenWrt service that benchmarks saved Proton VPN WireGuard profiles over the router’s current uplink. Maintain one active tunnel and one reusable test slot. During a benchmark, clients continue to use the active tunnel. After a candidate qualifies, switch the protected LAN’s routing and DNS to it. A separate kernel firewall guard controls which interface can carry forwarded traffic at all times, including during boot, switching, service failure and recovery.
+
+Implement the selector in Rust as a single statically linked Linux ARM64 executable with a foreground daemon and a local CLI. The daemon owns control-plane decisions. WireGuard encryption, packet forwarding, and firewall enforcement run in the kernel. One main loop owns daemon state and one worker runs commands and probes.
 
 The first release supports IPv4 client internet over Proton WireGuard or directly over the selected uplink. Add Tailscale as a fourth configuration after the core forwarding guard is verified. Tailscale can use a personal device at home or an EC2 instance as its exit. Keep routed client IPv6 blocked in every mode, including the Tailscale release, and keep local administration available. The supplied Proton profile supports IPv6 inside the tunnel and has an alternate IPv6 transport endpoint. Those independent features have their own follow-on packet-path tests. This plan assumes routed Ethernet WAN and Wi-Fi repeater uplinks. [GL.iNet Slate 7 user guide][gl-slate] · [Proton WireGuard downloads][proton-conf] · [GL.iNet Tailscale guide][gl-ts]
 
@@ -136,11 +138,13 @@ Run a cheap health check independently of the performance benchmark. Send bounde
 | Candidate health | After creating the test slot, give it up to 12 seconds for initial connectivity. Require successful probes to both targets before normal promotion. Keep timings configurable. |
 | Quality sample | Interleave active and candidate small probes across the same targets. Keep failure count and median successful response time. Use loss from a repeatable sample if the destination supports ICMP. Record HTTPS timeouts separately from ICMP loss. |
 | Throughput sample | Compare the active tunnel with the best eligible challenger on one fixed HTTPS object at a time. Use measured bytes and transfer duration, with a bounded byte range, HTTP response validation and timeouts. A default cap of 32 MiB per tunnel per round gives at most 64 MiB of test payload. Reject a sample that is too short, incomplete, or affected by another large LAN transfer. Increase the cap manually for faster wired links when those samples are too short to compare. |
-| Automatic schedule | Check quality periodically and after an uplink change. Run throughput tests on demand or during explicitly configured, unmetered windows. Default to light probes on travel links. Measure protected bridge counters before starting a large test so busy periods can be deferred. |
-| Promotion | For a scheduled change, require two comparable qualifying rounds for the same challenger on the same uplink. Default to throughput mode, requiring at least 20% higher goodput and no meaningful worsening of health, failure rate or latency. Offer a call-quality mode that ranks failure rate first, then median latency, using a configurable improvement threshold. Keep the active profile on ties and hold it for at least 10 minutes after a performance switch. |
+| Automatic schedule | Start with lightweight health checks on a single managed tunnel. In VPN Auto, check quality periodically and after an uplink change. Run throughput tests only on operator request in the first release. Check protected bridge counters before starting a throughput test and defer it when the link is busy. Scheduled throughput tests can be added later for explicitly configured, unmetered windows. |
+| Promotion | For a scheduled change, require two comparable qualifying rounds for the same challenger on the same uplink. For throughput-based promotion, require at least 20% higher goodput and no meaningful worsening of health, failure rate or latency. A call-quality policy ranks failure rate first, then median latency, using a configurable improvement threshold. Keep the active profile on ties and hold it for at least 10 minutes after a performance switch. |
 | Emergency failover | Bypass performance thresholds and dwell time after confirmed failure. Try a recently validated standby first, then candidates ranked on the current uplink. Failed profiles get capped backoff. If both health targets fail across more than one otherwise usable VPN, treat that as a possible test-target or uplink outage. Close when no verified route remains and retry with backoff. |
 
 Tag results with an uplink generation number, slot generation, profile ID and test-target version. Increment the uplink generation on material netifd changes such as gateway, L3 device or lease address changes. Cancel stale tests and discard their results on a mismatch. Rotate through a short candidate list serially. Select the most recent confirmed profile when rebuilding after reboot and revalidate its current health. Server ranking is specific to this Slate 7, this uplink and these targets. GL.iNet advertises up to 490 Mbps WireGuard throughput for Slate 7, so verify absolute speed separately with a wired LAN client and a repeatable test. [GL.iNet Slate 7 product specifications][gl-product] · [OpenWrt procd hotplug configuration][ow-hotplug]
+
+Limit the controller to one probe or throughput transfer in flight so slow uplinks cannot build up work. Probe the two health targets sequentially with per-request deadlines, a deadline for the whole round, and a small response-body limit. Skip a scheduled round if the previous round is still running. Apply capped backoff when retrying an unavailable profile. Give active health checks and recovery priority over manual throughput tests. When an active health check is due or the mode or uplink changes, cancel and reap any running benchmark transfer before starting the next probe. Stream and discard benchmark payloads as they arrive and retain only bounded diagnostics and measurements. A byte cap limits total test traffic, and the test can still saturate a slow uplink while it runs.
 
 For throughput, alternate test order between rounds and compare goodput as `8 × bytes received ÷ elapsed seconds`. Reject runs below a configurable elapsed-time floor, initially 0.5 seconds. Keep performance work cancelable so an uplink event or health failure can interrupt a candidate run. Apply a rolling byte budget in addition to the per-round cap. Use monotonic time for deadlines and sample age. TLS and WireGuard still depend on a viable system clock. Test a cold boot with an invalid clock. Keep the LAN closed if validation fails. For unattended deployment, validate a clock bootstrap path on this firmware before rollout. Start with local admin time recovery for the first test deployment. [curl manual][curl] · [WireGuard quick start][wg-quick]
 
@@ -166,32 +170,41 @@ Use A through D for a first pass. Run E when both router VPN profiles are slow, 
 
 ## 6. Control flow and failure recovery
 
-Run a single Go controller under `procd` with bounded respawn. Go owns configuration parsing, probe scheduling, ranking, mode transitions and recovery. A minimal OpenWrt init script starts the process. A thin netifd event hook wakes it, and the main loop coalesces events and inspects actual link state. Keep read-only status separate from commands that request changes. The service validates each request and serializes switch, import, probe and recovery operations. Packet forwarding, WireGuard encryption and the independent kill switch run in the kernel. [OpenWrt procd service management][ow-procd] · [OpenWrt procd service helpers][ow-procdsh] · [OpenWrt hotplug dispatch][ow-hotplug]
+`procd` runs `wg-selector daemon` in the foreground with bounded respawn. The same executable supplies `wg-selectorctl` through a symlink and supports `wg-selector ctl` for development and smoke tests. The CLI submits requests to the running daemon. A thin netifd hook sends a wakeup, and the daemon coalesces notifications and reads the actual link state. [OpenWrt procd service management][ow-procd] · [OpenWrt procd service helpers][ow-procdsh] · [OpenWrt hotplug dispatch][ow-hotplug]
 
 ### Runtime and testability
 
-Use the Go standard library for the first implementation. Keep ranking and transition decisions separate from router I/O and give the controller a replaceable command runner and monotonic clock. The real runner invokes `ip`, `wg`, `nft`, `ubus` and `curl` with argument lists, deadlines and checked results. Unit tests run on the development machine with `go test ./...` and recorded command outputs. In particular, inject failures and test that Direct → VPN closes WAN and DNS access before starting WireGuard and that failed tunnel validation leaves client forwarding blocked. Use the hardware tests in Section 7 to verify the real kernel and firewall behavior. [Go os/exec][go-exec] · [Go testing][go-testing]
+Use a Cargo package with a library for the profile parser, ranking policy, and transition logic and a thin binary for daemon and client entry points. Model requested mode, effective path, transition state, and worker outcomes with Rust enums. Keep router I/O behind a command runner and inject a clock for tests. Use the standard library for threads, bounded channels, Unix sockets, and monotonic deadlines. Keep any platform-specific process handling and structured `ubus` parsing in the OpenWrt adapter. [Rust bounded channels][rust-channel] · [Rust Unix sockets][rust-sockets] · [Rust monotonic clock][rust-instant]
 
-Go provides a self-contained deployment and has tooling for command execution, JSON, timers and tests. Rust remains an alternative if measurements show a meaningful resource constraint. Both Go and Rust need a Linux target when building on a Mac, including an Apple Silicon Mac. Go includes a managed runtime and garbage collector. Rust can have a smaller executable or lower resident memory for a given implementation, depending on its dependencies and build settings. We have no comparable measurements for this controller. Measure the Go build on the Slate before deciding whether an optimization or a runtime change is warranted. [Go target configuration][go-targets] · [Go garbage collection][go-gc] · [Rust ARM64 Linux musl target][rust-arm64]
+- The main loop owns all routing and DNS policy decisions, state changes, and timers. It serves status from its current snapshot while a command runs. It coalesces uplink wakeups, gives recovery and pause priority over probes, and returns a busy response for a competing operator change during an in-progress transition. A slow client has a request-size limit and an I/O deadline.
+- One worker executes one command or probe at a time. The main loop hands it one bounded job with a monotonic deadline, a cancellation signal, and the relevant generation IDs. The worker reports completion after cleanup. Only the main loop can advance a transition or schedule another job. On a mode or uplink change, cancel stale work, wait for the worker to finish, and discard stale probe results. An interrupted route, firewall, or resolver command can have applied changes. Close egress and reconcile actual state before retrying or reporting the effective path. Report `UNVERIFIED` if guard closure cannot be confirmed, and keep recovery focused on confirming closure.
+- Invoke `ip`, `wg`, `nft`, `ubus`, and `curl` directly with argument vectors and checked exit status. Enforce deadlines during execution, cap and drain diagnostics without letting full pipes block the child, and discard benchmark bodies as they arrive. On timeout or cancellation, terminate and reap the child before returning. If a helper spawns children, account for its process group and verify that no helper can make a delayed router change after cleanup or across a daemon restart. [Rust child process lifecycle][rust-child]
+- Run `cargo test` on the development machine using fake runners, a fake clock, and recorded command outputs. Cover Direct → VPN ordering, tunnel failure, guard closure failure, and cancellation during live verification. Test that canceled transitions still get a fresh deadline for cleanup. Use the router tests in Section 7 to verify actual kernel and firewall behavior. [Cargo test][cargo-test]
 
 ### Build and deploy
 
-Check `uname -m` and the installed firmware’s package architecture before choosing the target. For a confirmed Linux ARM64 userspace, run the following from the repo root on the Mac. Disabling cgo keeps the standard-library controller independent of the router’s C library and cross-linker. The Makefile builds the router binaries into `build/bin/`. Inspect them with `file` on the Mac. Check available overlay space, then smoke-test the binary on the exact router firmware before enabling its boot service. [Go target configuration][go-targets] · [Go cgo build configuration][go-cgo]
+Confirm `aarch64` on the Slate 7. Use rustup with the toolchain and `aarch64-unknown-linux-musl` target declared in `rust-toolchain.toml`. When explicitly building for that target, Cargo uses the macOS-native `aarch64-linux-musl-gcc` cross-linker already used in this project. Build from the repository root. [Rust ARM64 Linux musl target][rust-arm64] · [rustup cross-compilation][rustup-cross] · [Cargo target linker configuration][cargo-linker]
 
 ```sh
-make
+cargo test
+cargo build --locked --release --target aarch64-unknown-linux-musl
+cargo test --locked --release --target aarch64-unknown-linux-musl --no-run --lib
 ```
 
-### Memory and failure testing
+Start with a size-oriented Cargo release profile using `opt-level = "s"`, `lto = true`, one codegen unit, `panic = "abort"`, and `strip = "symbols"`. Treat a panic as a process failure. Recovery starts from the independent guard and verified router state, so cleanup of a failed transition must also work after a restart. [Cargo release profiles][cargo-profiles]
+
+The release artifact is `target/aarch64-unknown-linux-musl/release/wg-selector`. Verify with `file` and `llvm-readelf -h -l -d` that it is an AArch64 ELF with no program interpreter or `NEEDED` entries. Use `scripts/sync-build.sh` to copy the build to `/tmp/slate7-build/` and run `wg-selector --version` on the exact Slate 7 firmware before installing it or enabling its boot service. Deploy the executable as `/usr/bin/wg-selector`, the `/usr/bin/wg-selectorctl` symlink, and the OpenWrt service and guard files. Keep test executables off the production overlay. Measure the complete installed size against free overlay space. The size-optimized Rust hello-world measured about 260 KiB and its ELF format was verified locally. Router execution and representative selector size, CPU, and RAM are still unverified.
+
+### Resource use and failure testing
 
 - Keep a fixed recent-sample history per configured profile and a fixed recent-event history. Evict stale measurements on uplink change or profile removal. Keep the production logs in the existing bounded syslog path.
-- Allow one throughput benchmark at a time. Bound probe concurrency, command deadlines, and captured output. Cancel and reap child processes on failure or mode change. Reuse or stop timers and give any background goroutine a cancellation path.
-- Run a multi-hour test on the Slate with repeated probes, timeouts, failed connections, WAN changes, and profile switches. Compare the selector’s resident memory and peak, child-process count, and the router’s available memory before and after warm-up. Track trends and look for a plateau under repeated work. Measure with the usual router services running and include the peak during a benchmark. [Linux proc filesystem][linux-proc]
-- If measurements justify it, tune `GOMEMLIMIT` using observed headroom. Go treats it as a soft runtime target. The router’s memory budget also includes the kernel, other services and the controller’s child processes. Confirm the controller can recover from repeated failures without leaving a growing queue, retained outputs or unreaped children. [Go garbage collection][go-gc]
+- Apply Section 5’s measurement limits. Use a fixed worker count and bounded requests, results, and command output. Skip missed probe rounds and sleep until work or the next deadline when idle. Keep bulk throughput tests operator-triggered in the first release.
+- Run a multi-hour test on the Slate with the usual router services running. Compare idle behavior with a live call on a constrained uplink, plus runs with repeated timeouts, WAN changes, and profile switches. Record per-core CPU utilization, the selector’s and its children’s CPU use and resident memory, child-process counts, and the router’s available memory. Include the peak during a separate manual benchmark. Confirm that resource use stabilizes under repeated work and that canceled or timed-out probes leave no child processes running. [Linux proc filesystem][linux-proc]
 - Kill the controller during Direct → Proton after the WAN guard closes, with the physical uplink connected. Verify by capture that existing and new LAN flows and LAN DNS cannot egress directly. Verify that the kernel guard remains effective while `procd` restarts the controller and while the requested protected path is being revalidated. [OpenWrt procd service management][ow-procd] · [OpenWrt firewall4 chain order][ow-fw4]
 
 | State | What the service does |
 |---|---|
+| `UNVERIFIED` | Report that guard closure is unconfirmed. Retry closure and inspect actual firewall state before advancing to another path. |
 | `BLOCKED` | Keep client forwarding closed and the resolver file empty. Wait for the selected mode to have an eligible path. Keep local administration available. |
 | `ACTIVE` | Serve LAN and DNS through the effective backend. VPN Auto runs background Proton tests only while Proton is active. Direct validates the current WAN path and keeps both VPN backends down. |
 | `TESTING` | While VPN Auto uses Proton, load or recycle the other Proton slot, install its private test route, run probes and record results. Keep client steering on the current slot. A Tailscale trial uses `SWITCHING` and closes the gate while changing backends. |
@@ -200,7 +213,7 @@ make
 
 ### Switch between VPN profiles
 
-1. Acquire the writer lock. Confirm the candidate’s profile, slot and uplink generation. Keep the old slot intact. Record a pending transaction in RAM and retain the last confirmed profile on persistent storage.
+1. Begin a transition in the main loop. Confirm the candidate’s profile, slot and uplink generation. Keep the old slot intact. Record a pending transaction in RAM and retain the last confirmed profile on persistent storage.
 2. Atomically close the forward and resolver egress gates in the guard. Replace the active IPv4 route with the candidate route and update the dnsmasq servers file. The terminal unreachable rules stay installed throughout.
 3. Verify routing for a representative LAN source, the candidate’s bound probe socket, and the marked WireGuard endpoint. Check the guard and normal fw4 rules. Open the guard atomically for that slot and resolver. If route verification fails, reopen only a still-healthy previous VPN after restoring its route and DNS.
 4. Check fresh HTTPS and an uncached query against the router’s resolver. During commissioning, also confirm exit and DNS from a wired LAN client. If live verification fails, close the gate and restore the old slot only after revalidating it. With no healthy slot, leave the gate closed and the resolver upstream list empty.
@@ -210,12 +223,14 @@ Changing an exit IP can interrupt calls, TCP sessions and QUIC. Keep switching i
 
 ### Enter and leave Direct
 
-1. On an explicit local Direct request, take the writer lock, cancel scheduled candidate work and close client forwarding and upstream DNS. Validate the physical uplink and its generation, the `wan` zone, the route, and absence of WAN admin or port-opening rules. Stop both Proton slots and Tailscale before taking measurements.
+1. On an explicit local Direct request, begin a transition in the main loop. Cancel and reap running candidate work, then close client forwarding and upstream DNS. Validate the physical uplink and its generation, the `wan` zone, the route, and absence of WAN admin or port-opening rules. Stop both Proton slots and Tailscale before taking measurements.
 2. Install the approved physical route in the active table and the approved Direct DNS entry. Verify route lookups for client traffic and bound DNS. Open the independent guard and fw4 Direct forwarding allowlist in the same nftables transaction, and then check fresh HTTPS and DNS. Report `DIRECT · VPN OFF` with the uplink name. If validation fails, close the gates and report `BLOCKED` with the cause.
 3. When leaving Direct, clear the guard and fw4 WAN allowlists and close WAN DNS before installing any VPN routes or DNS. Revalidate the desired VPN before opening its gate. Existing Direct flows lose WAN egress as soon as the gate closes. If the VPN cannot connect, keep clients blocked and report the reason. An old Direct state cannot reopen WAN after this transition.
 4. Reconcile a fw4 reload or an uplink change against the current mode and authorization. If the allowlists or physical path are stale, close first and revalidate. On daemon or router restart, clear Direct authorization, close forwarding and upstream DNS, and restore the last configured protected mode. Record requested and effective modes separately so `DIRECT → VPN FIXED · BLOCKED` is distinguishable from active Direct.
 
 ### Local controls
+
+Use a Unix stream socket at `/tmp/wg-selector/control.sock` in a root-owned `0700` directory, with socket mode `0600`. All first-release commands require local root access. Use one size-limited, framed request and response per connection, with bounded concurrent connections and read and write deadlines. The daemon validates every request, including shortcut requests. The CLI reads profile imports from a local file and sends the contents over the socket. Profile contents stay out of process arguments, responses, and logs. Status reports both requested and effective modes and whether a transition is in progress. [Rust Unix sockets][rust-sockets]
 
 Proposed commands for one baseline run. Run the same client-side tests after each mode is active.
 
@@ -232,31 +247,25 @@ wg-selectorctl mode vpn-auto
 
 ### Nice to have
 
-Add local shortcuts for **Proton A**, **Proton B**, and **Direct** after the selector passes its mode-transition tests. One shortcut should submit one authenticated mode request. The selector holds the writer lock and handles the route, DNS, and firewall changes together. In Direct, it stops the VPN backends and allows ordinary WAN access after validating the physical uplink. When leaving Direct, it blocks WAN forwarding and WAN DNS first. It opens only the chosen tunnel after validation and keeps traffic blocked if the tunnel cannot connect.
+Add local shortcuts for **Proton A**, **Proton B**, and **Direct** after the selector passes its mode-transition tests. Each shortcut submits a single mode request through the same validated handler as the regular command. The main loop applies the same route, DNS, and firewall sequence for either form of the request.
 
 An optional physical switch can map to **VPN Auto** and **Direct**. Accept Direct only from a deliberate switch movement after startup. Keep protected startup behavior even if the switch is physically left in its Direct position. If the installed firmware’s switch hook cannot distinguish a boot event from a manual movement, use local shortcuts instead.
 
-Draft shortcut mapping for the Go `wg-selectorctl` client. Each shortcut selects one mode and uses the same validated mode handler as the regular command. Replace `second-profile-id` with the ID of the second imported profile.
+Use the imported profile IDs in the shortcut configuration. These are example mappings.
 
-```go
-func shortcutMode(name string) ([]string, bool) {
-	modes := map[string][]string{
-		"proton-a": {"vpn-fixed", "us-ny-718"},
-		"proton-b": {"vpn-fixed", "second-profile-id"},
-		"direct":   {"direct"},
-		"auto":     {"vpn-auto"},
-	}
-	args, ok := modes[name]
-	return args, ok
-}
-```
+| Shortcut | Mode request |
+|---|---|
+| `proton-a` | `mode vpn-fixed us-ny-718` |
+| `proton-b` | `mode vpn-fixed second-profile-id` |
+| `direct` | `mode direct` |
+| `auto` | `mode vpn-auto` |
 
 ### Settings, commands and logs
 
 | Item | Design |
 |---|---|
 | Persistent configuration | `/etc/config/wg_selector` holds managed interfaces, slots, table and mark reservations, probe targets, thresholds, budgets, timers, Direct and Tailscale policies, and the last configured protected mode. Root-only stores hold Proton credentials and Tailscale node state. A Direct session authorization lives in the running daemon and is cleared at restart. |
-| Runtime state | `/tmp/wg-selector` holds slot state, uplink generation, recent samples, the DNS servers file and a bounded diagnostic history. Reconstruct it at boot. |
+| Runtime state | `/tmp/wg-selector` holds the control socket, slot state, uplink generation, recent samples, the DNS servers file and a bounded diagnostic history. Reconstruct it at boot. |
 | Local commands | `wg-selectorctl status`, `import`, `probe`, `mode vpn-auto`, `mode vpn-fixed <profile-id>`, `mode tailscale <exit-id>`, `mode direct`, `pause`, and `resume`. Require local admin authorization for mutations. `pause` closes all client forwarding. `resume` restores the configured protected mode. |
 | Logging | Use `logread` via syslog and a compact status response. Record requested mode, effective mode, egress device, profile ID when applicable, state transition, reason, elapsed time, metrics, uplink generation and guard readiness. Log only safe WireGuard query fields, such as latest handshake and byte counters. |
 
@@ -264,8 +273,9 @@ func shortcutMode(name string) ([]string, bool) {
 
 | Milestone | Deliverable | Exit check |
 |---|---|---|
+| 0. Rust build and transition tests | Cargo package, cross-build, daemon and CLI entry points, and ported fake-runner tests. | Host tests pass. The static ARM64 binary prints its version on the Slate 7 without touching router configuration. |
 | 1. Inventory and isolation | Firmware and interface inventory, rule ownership, isolated test LAN, early guard and local recovery path. | Capture shows blocked direct IPv4, IPv6 and DNS from the test client before any profile is loaded and across a reboot. SSH over wired LAN works. |
-| 2. One managed tunnel | Parser, slot setup, IPv4 policy table, fw4 zone, DNS selection and simple status. | A wired LAN client has the expected VPN exit and resolver. Forcing a tunnel failure blocks both new and existing WAN-bound traffic. |
+| 2. One managed tunnel | Parser, slot setup, IPv4 policy table, fw4 zone, DNS selection, lightweight health checks and simple status. | A wired LAN client has the expected VPN exit and resolver. Forcing a tunnel failure blocks both new and existing WAN-bound traffic. |
 | 3. Two slots and manual switching | Inactive-slot provisioning, bound probes, staged promotion and rollback. | Confirm concurrent independent traffic and no WAN leak through successful switches or failed promotions. A bad candidate leaves active client traffic on the old tunnel. |
 | 4. Direct baseline | Direct config, explicit local mode control, WAN firewall gate, WAN resolver, and fixed-profile comparison. | A wired client reaches the internet through ordinary WAN NAT. Unsolicited inbound traffic remains blocked. Direct → VPN closes WAN for existing flows and a failed VPN leaves the client blocked. |
 | 5. Automatic selection | Metrics, configurable policy, dwell time, cooldown, metering, procd supervision, netifd reconciliation. | Dry-run decisions explain expected selections. Exercise congestion, all servers down, target outages and uplink changes before enabling automatic switching. |
@@ -278,7 +288,7 @@ For rollout, keep a wired admin client available and back up the existing networ
 
 Use a wired LAN test client, an upstream capture point you control, and controlled traffic destinations. Monitor the physical upstream and both WireGuard interfaces during each test. Use the upstream capture to verify egress and compare it with the public IP reported to the LAN client. Include the guest network if enabled. In VPN modes, observed upstream packets must match the allowed control plane and encrypted tunnel endpoints. In Direct, verify expected WAN forwarding, DNS egress, and rejection of unsolicited inbound traffic.
 
-Before router testing, use sanitized fixtures to test profile parsing, including dual-stack fields, commented alternate endpoints, duplicate fields and prohibited hooks. Replay synthetic measurements with a fake clock to verify ties, dwell time, backoff, budget exhaustion, stale uplink results and failure during each switch step. Keep the policy logic independent of the command runners so those tests can verify which transition and recovery action would be selected.
+Before router testing, use sanitized fixtures to test profile parsing, including dual-stack fields, commented alternate endpoints, duplicate fields and prohibited hooks. Replay synthetic measurements with a fake clock to verify ties, dwell time, backoff, budget exhaustion, stale uplink results and failure during each switch step. Test the command adapter with a child that stalls, a child that floods stdout and stderr, and a helper that spawns another process. Assert that output stays bounded, cancellation reaps the child, and a stale result cannot reopen egress. Test that a slow or oversized local request leaves status and recovery available.
 
 | Test | Expected result |
 |---|---|
@@ -294,6 +304,7 @@ Before router testing, use sanitized fixtures to test profile parsing, including
 | Boot with an invalid clock | Certificate validation stays enabled. The service reports the failed bootstrap and keeps the guard closed until time and tunnel health are verified. |
 | Ethernet ↔ repeater and captive or absent uplink | Measure cancellation, recovery time and LAN access in each enabled mode. Stale results are discarded. The forward gate remains closed until the current mode has a verified path. |
 | High link utilization and low data budget | Candidate throughput tests defer. The data cap holds. Light health checks continue and configuration changes can be inspected locally. |
+| Constrained uplink with a live call and repeated probe timeouts | Only one measurement runs at a time, and missed rounds do not queue. Timed-out children exit and resource use stabilizes. Compare call quality with and without routine probes on an uplink that can sustain the call. |
 
 ### Follow-on IPv6 work
 
@@ -332,7 +343,7 @@ config tailscale_fallback 'fallback'
 
 Tailscale documents that an offline forced exit cuts internet access and that expired exit-node keys leave advertised routes in place but unreachable. The Slate can also lose the route itself, for example if its local daemon stops or the firewall or configuration is reloaded. An ordinary WAN route can then carry client traffic if the firewall permits it. Treat the factory Tailscale integration’s kill-switch coverage as unverified. The selector’s independent firewall guard must protect LAN traffic and LAN-triggered DNS even when the Tailscale daemon or route is absent. [Tailscale system policies][ts-system-policy] · [Tailscale exit troubleshooting][ts-troubleshoot] · [GL.iNet Tailscale guide][gl-ts] · [GL.iNet VPN kill switch modes][gl-kill]
 
-1. Under the writer lock, close client forwarding and LAN upstream DNS. Cancel candidate tests, remove the outgoing backend’s routes and DNS permissions, and confirm it has stopped. Keep the independent guard and terminal unreachable rules in place through the whole transition.
+1. Begin the backend transition in the main loop. Cancel and reap running candidate work, then close client forwarding and LAN upstream DNS. Remove the outgoing backend’s routes and DNS permissions, and confirm it has stopped. Keep the independent guard and terminal unreachable rules in place through the whole transition.
 2. On the Slate, verify a compatible kernel TUN backend with a discoverable interface such as `tailscale0`. Run one selector-owned Tailscale instance under `procd`. Disable competing GL.iNet VPN and Tailscale control for the managed path. Verify CLI support for pinned exit selection and `--accept-dns=false` so the selector retains DNS ownership. Use `--netfilter-mode=off` on the Slate for selector-owned nftables and fw4 rules, and explicitly provide equivalent forwarding and source NAT. Inspect actual rules and tables after selecting the exit and after reload. Keep client lookups constrained to the selector’s table, preserve LAN management routes, and prove the Tailscale transport itself still reaches the physical uplink without a route loop. Tailscale’s normal exit-node setup can remain in place on the home or EC2 device. [Tailscale use an exit node][ts-use] · [Tailscale CLI][ts-cli] · [Tailscale netfilter modes][ts-netfilter] · [OpenWrt firewall configuration][ow-firewall]
 3. Permit only the Tailscale daemon’s required upstream transport during bootstrap and operation. It may need outbound control and relay HTTPS, STUN, direct peer UDP, and DNS for its own coordination. Prove socket-level isolation on the exact firmware, for example with a dedicated service identity or an isolated network namespace if the installed kernel supports it. Limit these exceptions to that identity and the verified WAN. A process-scoped bootstrap resolver may resolve Tailscale infrastructure. LAN DNS, dnsmasq and benchmark traffic must never use it. A blanket WAN TCP 443 or UDP forwarding exception is incompatible with this design. Leave Tailscale disabled if the installed firmware cannot enforce the separation. [Tailscale firewall ports][ts-ports] · [Tailscale connection types][ts-connections]
 4. Verify the selected exit’s tailnet identity and route. Bind fresh IPv4 HTTPS probes to the TUN interface. Match the observed public egress with an independently verified home or EC2 address, refreshing the expectation when a dynamic home address changes. With client forwarding still closed, enable DNS egress only to the configured IPv4 resolver via the TUN and verify an uncached query through dnsmasq. Open client forwarding after those checks pass, then verify the public IP and DNS from a LAN client during commissioning. The independent guard and a restricted fw4 Tailscale zone permit only the selected LAN-to-tunnel path and tracked return traffic. Unsupported firmware behavior, probe failure, or a missing route returns the system to the closed state before another authorized path is attempted. [Tailscale use an exit node][ts-use] · [Tailscale DNS behavior][ts-dns] · [OpenWrt firewall configuration][ow-firewall]
@@ -425,10 +436,13 @@ Performance depends on routing, available bandwidth and the router’s CPU. Use 
 [aws-ec2]: https://aws.amazon.com/ec2/pricing/on-demand/
 [aws-vpc]: https://aws.amazon.com/vpc/pricing/
 [tc-man]: https://www.linuxman7.org/linux/man-pages/man8/tc.8.html
-[go-exec]: https://pkg.go.dev/os/exec
-[go-testing]: https://pkg.go.dev/testing
-[go-targets]: https://go.dev/doc/install/source
-[go-cgo]: https://go.dev/src/cmd/cgo/doc.go
-[go-gc]: https://go.dev/doc/gc-guide
 [rust-arm64]: https://doc.rust-lang.org/rustc/platform-support/aarch64-unknown-linux-musl.html
+[rustup-cross]: https://rust-lang.github.io/rustup/cross-compilation.html
+[rust-channel]: https://doc.rust-lang.org/std/sync/mpsc/fn.sync_channel.html
+[rust-sockets]: https://doc.rust-lang.org/std/os/unix/net/struct.UnixListener.html
+[rust-instant]: https://doc.rust-lang.org/std/time/struct.Instant.html
+[rust-child]: https://doc.rust-lang.org/std/process/struct.Child.html
+[cargo-test]: https://doc.rust-lang.org/cargo/commands/cargo-test.html
+[cargo-linker]: https://doc.rust-lang.org/cargo/reference/config.html#targettriplelinker
+[cargo-profiles]: https://doc.rust-lang.org/cargo/reference/profiles.html
 [linux-proc]: https://docs.kernel.org/filesystems/proc.html
