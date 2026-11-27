@@ -9,7 +9,9 @@ The [selector design](docs/Slate7-WireGuard-Selector-Design.md) covers automatic
 | [`src/main.rs`](src/main.rs) | Executable entry point. |
 | [`src/lib.rs`](src/lib.rs) | Exports the selector module. |
 | [`src/selector.rs`](src/selector.rs) | Controller and mode transitions. |
-| [`tests/selector-transitions.rs`](tests/selector-transitions.rs) | Transition tests using a fake router. |
+| [`tests/selector-transitions.rs`](tests/selector-transitions.rs) | Transition regression tests using Mockall and a fake router. |
+
+The suite checks command order, cleanup after a timeout at each transition step, and cancellation from another thread during route verification. Mockall is a test dependency. The fake router exercises forwarding and DNS state in memory. The release gates in the [selector design](docs/Slate7-WireGuard-Selector-Design.md#7-implementation-sequence-and-release-gates) cover actual forwarding and DNS on the Slate 7.
 
 ## Build and test
 

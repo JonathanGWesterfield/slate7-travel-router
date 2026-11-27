@@ -3,6 +3,9 @@ name = "wg-selector"
 version = "0.1.0"
 edition = "2024"
 
+[dev-dependencies]
+mockall = "0.15"
+
 [profile.release]
 opt-level = "s"
 lto = true

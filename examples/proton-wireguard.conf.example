@@ -2,8 +2,8 @@
 # Documentation endpoint and placeholder keys. Obtain an actual profile from Proton.
 [Interface]
 PrivateKey = REPLACE_WITH_PRIVATE_KEY
-Address = 10.2.0.2/32, 2a07:b944::2:2/128
-DNS = 10.2.0.1, 2a07:b944::2:1
+Address = 10.2.0.2/32, 2001:db8::2/128
+DNS = 10.2.0.1, 2001:db8::1
 
 [Peer]
 PublicKey = REPLACE_WITH_PEER_PUBLIC_KEY
