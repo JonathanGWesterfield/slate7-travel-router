@@ -818,4 +818,7 @@ FodyWeavers.xsd
 
 # End of https://www.toptal.com/developers/gitignore/api/rust,goland+all,python,visualstudiocode,visualstudio,macos,vim,emacs,c++
 
+# Local router captures, notes, and real VPN profiles
+/diagnostics/
+*.conf
 
