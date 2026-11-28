@@ -1,6 +1,6 @@
 # Slate 7 travel router
 
-The [selector design](docs/Slate7-WireGuard-Selector-Design.md) covers automatic VPN selection, a Direct mode for baseline measurements, and router diagnostics. The Rust package currently contains the Direct and VPN Fixed transition logic, fake-runner tests, and a `--version` smoke command. The daemon and router integration are planned.
+The [selector MVP](docs/Slate7-WireGuard-Selector-Design.md#two-tunnel-mvp) uses a primary Proton WireGuard tunnel for LAN traffic and a reusable test tunnel for saved challengers. It starts with throughput floors of 30 Mb/s download and 9 Mb/s upload and favors responsiveness once both are met. The Rust package currently contains the Direct and VPN Fixed transition prototype, fake-runner tests, and a `--version` smoke command. The operational switcher and automatic benchmarking are planned.
 
 The [switcher test plan](docs/Slate7-Switcher-Test-Plan.md) lists the stock baseline, test cases, and release gates. The [test tooling design](docs/Slate7-Switcher-Test-Tooling-Design.md) describes how to extend the capture runner for repeatable selector and fault tests.
 
@@ -79,6 +79,24 @@ The last two commands can interrupt LAN traffic. Both require the tunnel kill sw
 
 The write mapping comes from static inspection. Verify the writes and their readback on a controlled uplink before wiring either protection into the selector. The diagnostic script reads the protection settings and leaves them in place. A failing client HTTPS probe provides evidence for that test destination. DNS answers can be cached. Use an independent upstream capture to verify the no-leak requirements in the [selector design](docs/Slate7-WireGuard-Selector-Design.md#verification-matrix). Store unit-specific output under `diagnostics/local/`.
 
+### Measure the connection during a call
+
+Start a test call on the Mac behind the Slate. The first command samples short HTTPS requests and reports TCP connection time and failed requests. The second adds one 64 KiB upload to Cloudflare at a default target rate of 8 KiB/s. Watch the call's statistics during both runs. Press Ctrl-C to stop.
+
+```sh
+python3 scripts/slate7-call-quality.py
+python3 scripts/slate7-call-quality.py --upload incumbent
+```
+
+For a [second stock tunnel](docs/Slate7-Firmware-Capability-Tests.md#2-candidate-isolation-while-the-primary-tunnel-works), supply its actual WireGuard device and independently verified public IPv4. The Mac stays on the primary VPN. The Slate binds its candidate HTTPS requests and upload to the second tunnel.
+
+```sh
+python3 scripts/slate7-call-quality.py --candidate-interface "$CANDIDATE_IFACE" \
+  --candidate-exit "$CANDIDATE_EXIT_IPV4" --upload candidate
+```
+
+During an upload, a failed primary probe or two consecutive samples at least 40 ms above the baseline median stop the transfer. The script records the baseline, optional upload, and follow-up samples under `diagnostics/local/slate7-call-quality/`. See the [call trial results](docs/Slate7-Switcher-Test-Plan.md#candidate-measurement-during-a-call) for the observed routing and TCP connection times at the tested load.
+
 ### Automated capture trial
 
 Run from the Slate LAN with `tshark` on the Mac and `tcpdump` on the capture device. By default the script captures on the Slate. It discovers the IPv4 default-route interfaces and records them all, runs the 30-second bounded outage diagnostic alongside pinned HTTPS and fresh DNS probes, and checks the resulting captures. Each run writes its captures, timestamped logs, and summary under `diagnostics/local/slate7-leak-runs/`.
@@ -95,3 +113,7 @@ python3 scripts/slate7-leak-test.py --peer 2001 \
 ```
 
 For a wired-only test, disconnect the Slate's Repeater uplink before running with only `--upstream eth0=en5`. A Slate-side result can miss hardware-offloaded traffic. The summary reports test-probe matches and flags incomplete captures. The checks cover the sampled IPv4 HTTPS and plaintext DNS probes.
+
+### Test standby rotation and promotion
+
+Use the [two-tunnel lab instructions](docs/Slate7-Firmware-Capability-Tests.md#run-the-standby-rotation-and-promotion-tests) to launch the local batch, follow its progress offline, and add the equipment for a full qualification run.

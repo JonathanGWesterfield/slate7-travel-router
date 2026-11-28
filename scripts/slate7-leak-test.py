@@ -27,7 +27,11 @@ DEVICE = r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
 # and exit when the SSH channel closes, including on an interrupted run.
 REMOTE_CAPTURE = """
 exec 3<&0
-tcpdump -i "$1" -nn -s 0 -U -w - </dev/null &
+device=$1
+shift
+snaplen=$1
+shift
+tcpdump -i "$device" -nn -s "$snaplen" -U -w - "$@" </dev/null &
 recorder=$!
 ( IFS= read -r stop <&3; kill -TERM "$recorder" 2>/dev/null ) &
 watcher=$!
@@ -69,14 +73,14 @@ def capture_point(value):
 
 
 class Capture:
-    def __init__(self, directory, uplink, host, device):
+    def __init__(self, directory, uplink, host, device, packet_filter=(), snaplen=0):
         self.uplink = uplink
         self.pcap = directory / f"{uplink}.pcap"
         self.log = directory / f"{uplink}.tcpdump.log"
         if host is None:
-            command = ["sudo", "-n", "tcpdump", "-i", device, "-nn", "-s", "0", "-U", "-w", "-"]
+            command = ["sudo", "-n", "tcpdump", "-i", device, "-nn", "-s", str(snaplen), "-U", "-w", "-", *packet_filter]
         else:
-            command = SSH + [host, shlex.join(["sh", "-c", REMOTE_CAPTURE, "slate7-capture", device])]
+            command = SSH + [host, shlex.join(["sh", "-c", REMOTE_CAPTURE, "slate7-capture", device, str(snaplen), *packet_filter])]
         with self.pcap.open("wb") as packets, self.log.open("wb") as diagnostics:
             self.process = subprocess.Popen(command, stdin=subprocess.PIPE if host else subprocess.DEVNULL,
                                             stdout=packets, stderr=diagnostics, start_new_session=host is not None)

@@ -31,7 +31,7 @@ Use a small JSON scenario format so the existing Python runtime can parse it wit
 
 | Input | Required information |
 |---|---|
-| Lab topology | Slate and upstream SSH aliases, LAN gateway, client and guest segments, expected uplinks and capture points, and optional tunnel interfaces. Identify the separate management route used for observer control. |
+| Lab topology | Slate and upstream SSH aliases, LAN gateway, client and guest segments, expected uplinks and capture points, and both tunnel interfaces and their starting roles for two-tunnel cases. Identify the separate management route used for observer control. |
 | Profiles and targets | Stock IDs or selector profile IDs, numeric endpoint and UDP port, expected public exit or controlled identity evidence, two health targets, and dedicated HTTPS, DNS and stream targets where required. Store references to provisioned credentials. |
 | Starting state and operation | Stock or selector driver, initial mode and profile, action or fault, health and reconnect windows, expected phase sequence, deadlines, and restoration target. |
 | Evidence and assertions | Required captures, probe types, allowed encrypted transports and scoped bootstrap traffic, state and exit checks, and limits for timed cases. |
@@ -40,14 +40,20 @@ Use a small JSON scenario format so the existing Python runtime can parse it wit
 
 Provide two scenario drivers over the same observers. The stock driver uses the existing Dashboard operations. The selector driver issues the [documented local CLI requests](Slate7-WireGuard-Selector-Design.md#local-controls) and collects structured status with requested and effective mode, profile, uplink and slot generations, guard readiness, and reason. Match readiness to observed client traffic and the intended exit. Use a request deadline and bounded polling; a handshake alone does not establish LAN readiness.
 
-An explicit switch scenario requests `mode vpn-fixed` for the selected profile. An automatic recovery scenario requests `mode vpn-auto` before arming the fault, then observes reconnect attempts, candidate order and actual recovery. The injector controls the fault duration; the switcher chooses the fallback. Each driver owns restoration for the state it changed. Preserve an offline analysis entry point so captures can be replayed without SSH, `sudo`, or another live transition.
+An explicit switch scenario requests `mode vpn-fixed` for the selected profile. For two-tunnel Auto, observe the active LAN assignment, test-tunnel rotation, bound benchmarks, final candidate health check, promotion, and reuse of the old primary. Inject candidate failure before rotation or after the benchmark completes. The wired observer verifies that the primary exit and DNS hold during rotation and verifies the new exit after promotion. An independent upstream capture checks for bypass throughout. After the MVP, add ranked outage failover scenarios that observe reconnect attempts and candidate order. Each driver owns restoration for the state it changed. Preserve an offline analysis entry point so captures can be replayed without SSH, `sudo`, or another live transition.
 
 Proposed command forms for the extended runner are below. The scenario contains its topology and capture mappings. The current stock form in the test plan is available today.
 
 ```sh
-python3 scripts/slate7-leak-test.py --scenario diagnostics/local/auto-failover.json
+python3 scripts/slate7-leak-test.py --scenario diagnostics/local/two-tunnel-auto.json
 python3 scripts/slate7-leak-test.py --analyze diagnostics/local/slate7-leak-runs/RUN_DIRECTORY
 ```
+
+### Firmware qualification runs
+
+Use the same lab harness for the [firmware upgrade gate](Slate7-Switcher-Test-Plan.md#firmware-upgrade-qualification). Run the read-only RPC smoke as the first stage and report it immediately. Run the stock and selector drivers sequentially from the same restored starting state. Apply the same probe, packet, and protection assertions to both, and fail preflight if the installed firmware or selector differs from the requested run identity.
+
+Save the versioned local baseline and candidate results with the exact firmware and selector identities, redacted RPC requests and responses, saved profile order, runtime peer, route and protection snapshots, and acknowledgment and recovery times. Compare only fields the adapter consumes and behavior the scenarios require. Ignore volatile values such as timestamps and counters when comparing response shape. Keep a sanitized fixture for each detected contract break so host tests can reproduce it before the next hardware run.
 
 ## Traffic and packet evidence
 
@@ -56,6 +62,7 @@ python3 scripts/slate7-leak-test.py --analyze diagnostics/local/slate7-leak-runs
 | New HTTPS and exit probe | Reuse pinned IPv4 HTTPS with normal TLS validation. Add a controlled endpoint that records a per-run request token and returns the observed source IP or exit identity. Record attempt and completion times and validate the expected status and body. Keep port and destination data for matching direct TCP SYNs even if TLS fails. |
 | Client and router DNS | Use an owned test zone with unique per-attempt labels and known answers. Keep the current public `sslip.io` probe for stock smoke runs. Capture client queries to the Slate and correlate upstream queries with names and authoritative logs when available. Exercise direct external UDP and TCP DNS, and DoH/DoT against controlled resolvers with known destination addresses so encrypted resolver bypass is observable. |
 | Existing flows and IPv6 | Use an established TCP connection and a paced UDP stream with sequence numbers, plus separate new-flow probes. Record gaps, disconnects and reconnects and observe both sender and receiver. Generate functional IPv6 attempts against a reachable lab destination and verify protected WAN behavior. Check guest egress and local management separately. |
+| Performance selection | Use the same controlled upload and download targets for both profiles. Record verified bytes and elapsed time per direction, the paced load, idle and loaded latency samples, probe failures, and the selector's decision. Preserve the configured floors and responsiveness margin so offline analysis can check the decision. |
 | Capture and classifier | Extend `tshark` matching with each scenario's destination tuples, directions, unique DNS names, correlatable streams, and exact approved tunnel endpoints. Capture both WAN directions and both WireGuard slots when isolation matters. Attribute from known source interfaces or addresses and time windows. Classify an outbound test SYN as direct traffic even with zero successful requests. Record any direct DNS, including clock-related lookups, and require explicit expected bootstrap scope for the custom guard. |
 | Timing and confidence | Use monotonic times for local durations and UTC plus event IDs for joining logs across hosts. Verify clock alignment or record offsets and uncertainty before asserting a short deadline. Log both probe launch and completion, fault apply and remove, and state changes. Check probe cadence in every required phase and preserve evidence of an actual outage. |
 
@@ -80,6 +87,6 @@ Register restoration for each fault as soon as it is armed. Verify teardown even
 Write one run directory under `diagnostics/local/` containing firmware/build and redacted topology, resolved targets, phase and probe logs, initial and final status and routes, fault actions and counters, captures and recorder diagnostics, and a summary. Report `PASS`, `FAIL`, or `INCONCLUSIVE` per scenario, with evidence for the decisive assertion. Keep a positive leak finding even if another observation is incomplete. Exit successfully only for a complete pass; return nonzero for a failed or inconclusive run. Make the packet analysis repeatable on saved input. A machine-readable summary should include scenario, outcome, phase durations, capture scope, and evidence paths.
 
 1. **Reuse the stock harness.** Extract the driver and fault lifecycle from the observation path. Keep the existing stock command working, add offline analysis and fixtures, and reproduce the current baseline on the Slate.
-2. **Add selector switching.** Implement the CLI adapter, verified exit probe, and reusable endpoint block. Run healthy switch, unavailable candidate, fixed outage, and Auto reconnect/fallback on the isolated LAN as those modes land.
+2. **Add selector switching.** Implement the CLI adapter, verified exit probe, and reusable endpoint block. Run healthy switches, unavailable candidates, fixed outages, and two-tunnel Auto trials on the isolated LAN as those modes land.
 3. **Extend live coverage.** Add controlled traffic targets, existing streams, IPv6 and encrypted DNS probes, boot/reload observation, and uplink perturbation. Validate independent capture on both actual uplinks before the primary LAN rollout.
 4. **Expand deterministic and soak coverage.** Add Linux lab fixtures, scenario automation for available power and link controls, resource sampling, and long-running tests. Use the same scenario and evidence formats for repeatable regression runs.
