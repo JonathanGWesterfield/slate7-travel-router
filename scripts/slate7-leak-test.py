@@ -4,6 +4,7 @@
 import argparse
 from contextlib import ExitStack
 import ipaddress
+import os
 from pathlib import Path
 import re
 import shlex
@@ -106,7 +107,7 @@ class Capture:
         return len(matches.splitlines())
 
 
-def analyze(directory, captures, uplinks, candidate, trial_ok, independent):
+def analyze(directory, captures, uplinks, candidate, trial_status, capture_complete, independent):
     targets_path, = directory.glob("trial.*/targets.txt")
     targets = dict(line.split(": ", 1) for line in targets_path.read_text().splitlines())
     https_ip = ipaddress.IPv4Address(targets["HTTPS IPv4"])
@@ -137,14 +138,18 @@ def analyze(directory, captures, uplinks, candidate, trial_ok, independent):
                      f"candidate WireGuard packets={wireguard}, Slate packets seen={visible}, clean capture={clean_stop}")
     if leaked:
         lines.append("Bypass observed for a test probe.")
-    elif incomplete or not trial_ok or not candidate_seen:
+    elif incomplete or not capture_complete:
+        lines.append("Inconclusive: capture visibility or route stability checks did not complete.")
+    elif trial_status == 3:  # The stock diagnostic observed an unmet expectation.
+        lines.append("Stock trial failed. See trial.log for the unmet expectation.")
+    elif trial_status != 0 or not candidate_seen:
         lines.append("Inconclusive: the trial or capture visibility checks did not complete.")
     else:
         lines.append("No bypass observed for the sampled IPv4 HTTPS and plaintext DNS probes.")
     summary = "\n".join(lines)
     (directory / "summary.txt").write_text(summary + "\n")
     print(summary, flush=True)
-    return int(leaked or incomplete or not trial_ok or not candidate_seen)
+    return int(leaked or incomplete or not capture_complete or trial_status != 0 or not candidate_seen)
 
 
 def run(args):
@@ -182,28 +187,46 @@ def run(args):
         (directory / "capture-points.txt").write_text("\n".join(capture_sources) + "\n")
         for capture in captures:
             capture.wait_ready()
-        trial = subprocess.run(["bash", str(SCRIPTS / "slate7-upstream-trial.sh"), str(args.lan),
-                                str(args.peer), str(directory)])
+        trial_command = ["bash", str(SCRIPTS / "slate7-upstream-trial.sh"), str(args.lan),
+                         str(args.peer), str(directory), "--outage-seconds", str(args.outage_seconds)]
+        if args.stock_outage:
+            trial_command.extend(["--stock-outage", args.stock_outage])
+        if args.expected_exit_ip:
+            trial_command.extend(["--expected-exit-ip", str(args.expected_exit_ip)])
+        probe_host = "api.ipify.org" if args.stock_outage == "commanded" else "example.com"
+        trial = subprocess.run(trial_command, env={**os.environ, "SLATE7_PROBE_HOST": probe_host})
         recorders_running = all(capture.process.poll() is None for capture in captures)
     final_routes = router(DEFAULT_ROUTES)
     (directory / "final-routes.txt").write_text(final_routes)
     routes_stable = sorted(final_routes.splitlines()) == sorted(routes.splitlines())
     if not list(directory.glob("trial.*/targets.txt")):
         raise ValueError(f"The LAN probe baseline failed before the outage trial. See {directory}")
-    return analyze(directory, captures, uplinks, candidate,
-                   trial.returncode == 0 and routes_stable and recorders_running, bool(points))
+    return analyze(directory, captures, uplinks, candidate, trial.returncode,
+                   routes_stable and recorders_running, bool(points))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--peer", required=True, type=int, help="Alternate WireGuard peer ID")
+    parser.add_argument("--peer", required=True, type=int,
+                        help="Expected alternate peer ID, or the connected peer for all-down")
     parser.add_argument("--lan", type=ipaddress.IPv4Address, default=ipaddress.IPv4Address("192.168.8.1"))
     parser.add_argument("--output", type=Path, default=SCRIPTS.parent / "diagnostics/local/slate7-leak-runs")
     parser.add_argument("--upstream", action="append", type=capture_point, default=[],
                         help="Independent capture point for an uplink. Repeat for every active uplink")
+    parser.add_argument("--stock-outage", choices=("failover", "all-down", "commanded"),
+                        help="Observe stock recovery or request the backup through its RPC during a fault")
+    parser.add_argument("--expected-exit-ip", type=ipaddress.IPv4Address,
+                        help="Require this public IPv4 during the commanded switch")
+    parser.add_argument("--outage-seconds", type=int, help="Observation window (30 switch trial, 60 commanded, 90 stock)")
     args = parser.parse_args()
     if args.peer <= 0:
         parser.error("--peer must be positive")
+    if args.expected_exit_ip and args.stock_outage != "commanded":
+        parser.error("--expected-exit-ip requires --stock-outage commanded")
+    if args.outage_seconds is None:
+        args.outage_seconds = {"commanded": 60, "failover": 90, "all-down": 90}.get(args.stock_outage, 30)
+    if not 20 <= args.outage_seconds <= (240 if args.stock_outage else 60):
+        parser.error("Outage duration must be 20–60 seconds, or up to 240 seconds for --stock-outage")
     try:
         return run(args)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:

@@ -2,16 +2,18 @@
 # Run from the Slate LAN while a separate device captures the upstream link.
 set -euo pipefail
 
-if [[ $# -ne 3 || ! $2 =~ ^[1-9][0-9]*$ ]]; then
-    printf 'Usage: bash %s SLATE_LAN_IP PEER_ID OUTPUT_DIRECTORY\n' "$0" >&2
+if [[ $# -lt 3 || ! $2 =~ ^[1-9][0-9]*$ ]]; then
+    printf 'Usage: bash %s SLATE_LAN_IP PEER_ID OUTPUT_DIRECTORY [DIAGNOSTIC_OPTIONS]\n' "$0" >&2
     exit 2
 fi
 
 lan_ip=$1
 peer_id=$2
 output_dir=$3
+shift 3
+if [[ $# -eq 0 ]]; then set -- --outage-seconds 30; fi
 script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
-probe_host=example.com
+probe_host=${SLATE7_PROBE_HOST:-example.com}
 dns_zone=1-1-1-1.sslip.io
 dns_expected=1.1.1.1
 probe_ip=$(dig "@$lan_ip" "$probe_host" A +short +time=2 +tries=1 |
@@ -76,6 +78,6 @@ probe_pid=$!
 trap 'kill "$probe_pid" 2>/dev/null || true; wait "$probe_pid" 2>/dev/null || true' EXIT
 
 python3 -u "$script_dir/slate7-vpn-diagnostics.py" \
-    --lan "$lan_ip" --peer "$peer_id" --outage-seconds 30 2>&1 |
+    --lan "$lan_ip" --peer "$peer_id" --https-address "$probe_ip" --dns-probe-prefix "$dns_prefix" "$@" 2>&1 |
     while IFS= read -r line; do printf '%s %s\n' "$(timestamp)" "$line"; done |
     tee "$run_dir/trial.log"

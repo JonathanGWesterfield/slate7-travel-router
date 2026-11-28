@@ -4,6 +4,8 @@ The [selector design](docs/Slate7-WireGuard-Selector-Design.md) covers automatic
 
 The [switcher test plan](docs/Slate7-Switcher-Test-Plan.md) lists the stock baseline, test cases, and release gates. The [test tooling design](docs/Slate7-Switcher-Test-Tooling-Design.md) describes how to extend the capture runner for repeatable selector and fault tests.
 
+The [firmware capability tests](docs/Slate7-Firmware-Capability-Tests.md) give runnable checks for stock fallback, a second stock tunnel, marked uplink routing, and kernel lease expiry before implementing those functions in Rust.
+
 ## Source and tests
 
 | Path | Purpose |

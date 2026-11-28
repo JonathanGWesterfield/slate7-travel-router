@@ -2,6 +2,7 @@
 """Inspect the stock VPN and optionally test a profile switch from a Slate LAN client."""
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 import ipaddress
 import json
@@ -14,6 +15,7 @@ import uuid
 
 
 PROBE_HOST = "example.com"
+EXIT_PROBE_HOST = "api.ipify.org"
 ROUTER_RPC = (
     "curl -q -fsS --noproxy '*' --max-time 5 -H 'glinet: 1' "
     "-H 'Content-Type: application/json' --data-binary @- http://127.0.0.1/rpc"
@@ -60,6 +62,10 @@ wg show "$2" endpoints | awk -v key="$peer_key" '
 
 
 class DiagnosticError(Exception):
+    pass
+
+
+class StockTrialFailed(DiagnosticError):
     pass
 
 
@@ -175,8 +181,8 @@ def show_control_hints(ssh_host):
             print("  " + " ".join(snippet.split()))
 
 
-def resolve_lan(dns_server):
-    result = run(["dig", f"@{dns_server}", PROBE_HOST, "A", "+short", "+time=2", "+tries=1"], timeout=4)
+def resolve_lan(dns_server, host=PROBE_HOST):
+    result = run(["dig", f"@{dns_server}", host, "A", "+short", "+time=2", "+tries=1"], timeout=4)
     for line in result.stdout.splitlines():
         try:
             return ipaddress.IPv4Address(line)
@@ -189,13 +195,22 @@ def resolve_lan(dns_server):
 class LanProbe:
     dns_server: ipaddress.IPv4Address
     https_address: ipaddress.IPv4Address
+    host: str = PROBE_HOST
+
+    def https(self, output):
+        self.verify_gateway()
+        return run(["curl", "-q", "-fsS", "--noproxy", "*", "--ipv4", "--max-time", "2",
+                    "--resolve", f"{self.host}:443:{self.https_address}", "-o", output,
+                    f"https://{self.host}/"], timeout=4)
 
     def https_works(self):
-        self.verify_gateway()
-        result = run(["curl", "-q", "-fsS", "--noproxy", "*", "--ipv4", "--max-time", "2",
-                      "--resolve", f"{PROBE_HOST}:443:{self.https_address}", "-o", "/dev/null",
-                      f"https://{PROBE_HOST}/"], timeout=4)
-        return result.returncode == 0
+        return self.https("/dev/null").returncode == 0
+
+    def public_exit(self):
+        result = self.https("-")
+        if result.returncode:
+            return None
+        return ipaddress.IPv4Address(result.stdout.strip())
 
     def verify_gateway(self):
         result = run(["route", "-n", "get", str(self.https_address)])
@@ -204,11 +219,12 @@ class LanProbe:
             raise DiagnosticError("The Mac's IPv4 test route does not use the specified Slate LAN address")
 
 
-def lan_probe(dns_server):
-    address = resolve_lan(dns_server)
+def lan_probe(dns_server, host=PROBE_HOST, address=None):
+    if address is None:
+        address = resolve_lan(dns_server, host)
     if address is None:
         raise DiagnosticError("LAN DNS did not return an IPv4 address for the baseline test")
-    probe = LanProbe(dns_server, address)
+    probe = LanProbe(dns_server, address, host)
     if not probe.https_works():
         raise DiagnosticError("The LAN HTTPS baseline failed before any switch was attempted")
     print("LAN baseline: DNS answered and pinned IPv4 HTTPS succeeded")
@@ -230,14 +246,15 @@ def wait_for_peer(ssh_host, tunnel_id, interface, expected, probe, phase):
     raise DiagnosticError(f"{phase} timed out before the expected peer and LAN probes passed")
 
 
-def outage_test(ssh_host, target, endpoint, seconds, probe):
+@contextmanager
+def block_endpoints(ssh_host, endpoints, seconds):
     table = "slate7_diag_" + uuid.uuid4().hex[:10]
-    address, port = endpoint
+    elements = ", ".join(f"{address} . {port} timeout {seconds}s" for address, port in endpoints)
     rules = f"""table inet {table} {{
         set blocked {{
             type ipv4_addr . inet_service
             flags timeout
-            elements = {{ {address} . {port} timeout {seconds}s }}
+            elements = {{ {elements} }}
         }}
         chain output {{
             type filter hook output priority -10; policy accept;
@@ -246,8 +263,24 @@ def outage_test(ssh_host, target, endpoint, seconds, probe):
     }}"""
     remote(ssh_host, "nft --check -f -", payload=rules)
     try:
-        started = time.monotonic()
         remote(ssh_host, "nft -f -", payload=rules)
+        yield table
+    finally:
+        try:
+            remote(ssh_host, f"nft delete table inet {table}")
+        except (DiagnosticError, subprocess.TimeoutExpired) as error:
+            raise DiagnosticError(f"Could not confirm removal of {table}; its endpoint entries expire automatically. {error}") from error
+
+
+def endpoint_drops(ssh_host, table):
+    counts = json.loads(remote(ssh_host, f"nft -j list chain inet {table} output"))
+    return sum(item["counter"]["packets"] for entry in counts["nftables"]
+               for item in entry.get("rule", {}).get("expr", []) if "counter" in item)
+
+
+def outage_test(ssh_host, target, endpoint, seconds, probe):
+    started = time.monotonic()
+    with block_endpoints(ssh_host, [endpoint], seconds) as table:
         print(f"Outage trial: blocked the connected peer {target}'s WireGuard endpoint", flush=True)
         successes = samples = 0
         while time.monotonic() + 6 < started + seconds:
@@ -260,22 +293,15 @@ def outage_test(ssh_host, target, endpoint, seconds, probe):
             samples += 1
             print(f"Endpoint blocked +{elapsed:.1f}s HTTPS={https_ok} DNS={dns_ok}", flush=True)
             time.sleep(1)
-        counts = json.loads(remote(ssh_host, f"nft -j list chain inet {table} output"))
-        dropped = sum(item["counter"]["packets"] for entry in counts["nftables"]
-                      for item in entry.get("rule", {}).get("expr", []) if "counter" in item)
+        dropped = endpoint_drops(ssh_host, table)
         print(f"Outage evidence: VPN UDP drops={dropped}, successful LAN HTTPS probes={successes}/{samples}")
         if not dropped or not samples:
             raise DiagnosticError("Endpoint outage was inconclusive: need both VPN UDP drops and LAN probe samples")
         if successes:
             raise DiagnosticError("LAN HTTPS succeeded during the endpoint fault; the LAN egress path is unverified")
-    finally:
-        try:
-            remote(ssh_host, f"nft delete table inet {table}")
-        except (DiagnosticError, subprocess.TimeoutExpired):
-            print("Could not confirm fault-table removal; its endpoint entry has a kernel timeout.", file=sys.stderr)
 
 
-def trial(args, tunnel, default_enabled, probe):
+def stock_state(ssh_host, tunnel, default_enabled):
     if tunnel["killswitch"] is not True or default_enabled:
         raise DiagnosticError("Switch trials require an enabled tunnel kill switch and disabled default WAN rule")
     tunnel_id = int(tunnel["tunnel_id"])
@@ -287,15 +313,51 @@ def trial(args, tunnel, default_enabled, probe):
         raise DiagnosticError(f"Expected one WireGuard profile group at baseline, found {len(configs)}")
     config = configs[0]
     group_id = int(config["group_id"])
-    original = saved_profiles(args.ssh, tunnel_id, group_id)
+    original = saved_profiles(ssh_host, tunnel_id, group_id)
     if original != [int(peer) for peer in config["id_list"]]:
         raise DiagnosticError("The Dashboard and saved profile file disagree at baseline")
-    current, handshake = peer_state(args.ssh, tunnel_id, interface)
-    if not original or original[0] != current or not handshake or args.peer == current:
-        raise DiagnosticError("A trial needs a different peer and a restorable, connected first profile")
-    candidate_group = remote(args.ssh, f"uci -q get wireguard.peer_{args.peer}.group_id").strip()
-    if candidate_group != str(group_id):
+    current, handshake = peer_state(ssh_host, tunnel_id, interface)
+    if current not in original or not handshake:
+        raise DiagnosticError("Start with a saved peer connected")
+    return tunnel_id, interface, group_id, original, current
+
+
+def verify_live_endpoint(ssh_host, peer, interface, endpoint):
+    command = shlex.join(["sh", "-c", ACTIVE_ENDPOINT, "slate7-diagnostics", str(peer), interface])
+    address, port = endpoint
+    if remote(ssh_host, command).strip() != f"{address}:{port}":
+        raise DiagnosticError(f"The live WireGuard interface does not have just peer {peer} at its saved endpoint")
+
+
+def verify_profile_group(ssh_host, peer, group_id):
+    if remote(ssh_host, f"uci -q get wireguard.peer_{peer}.group_id").strip() != str(group_id):
         raise DiagnosticError("The requested peer is outside the tunnel's current profile group")
+
+
+def restore_profiles(args, tunnel_id, interface, group_id, original, current, probe):
+    print(f"Restoring configured profile order {original}", flush=True)
+    saved, default_now = get_tunnel(args.ssh)
+    if int(saved["tunnel_id"]) != tunnel_id or saved["killswitch"] is not True or default_now:
+        raise DiagnosticError("Router settings changed independently; verify both protections in the Dashboard")
+    saved_order = saved_profiles(args.ssh, tunnel_id, group_id)
+    other_peers = [peer for peer in original if peer != args.peer]
+    if saved_order not in (original, [args.peer], [args.peer] + other_peers, other_peers + [args.peer]):
+        raise DiagnosticError("Router settings changed independently; verify the original profile list in the Dashboard")
+    saved_peer, _ = peer_state(args.ssh, tunnel_id, interface)
+    if saved_order != original or saved_peer != current:
+        set_profiles(args.ssh, tunnel_id, group_id, original)
+    wait_for_peer(args.ssh, tunnel_id, interface, current, probe, "Restoration")
+    restored, default_after = get_tunnel(args.ssh)
+    if (int(restored["tunnel_id"]) != tunnel_id or restored["killswitch"] is not True or default_after
+            or saved_profiles(args.ssh, tunnel_id, group_id) != original):
+        raise DiagnosticError("The original profile list and protection flags could not be confirmed")
+
+
+def trial(args, tunnel, default_enabled, probe):
+    tunnel_id, interface, group_id, original, current = stock_state(args.ssh, tunnel, default_enabled)
+    if original[0] != current or args.peer == current:
+        raise DiagnosticError("Start the switch trial on the first saved peer and request a different peer")
+    verify_profile_group(args.ssh, args.peer, group_id)
     endpoint = peer_endpoint(args.ssh, args.peer) if args.outage_seconds else None
     if endpoint is not None and endpoint == peer_endpoint(args.ssh, current):
         raise DiagnosticError("The current and candidate profiles share an endpoint")
@@ -308,31 +370,165 @@ def trial(args, tunnel, default_enabled, probe):
         if selected["killswitch"] is not True or default_after:
             raise DiagnosticError("A protection flag changed during the switch")
         if endpoint is not None:
-            command = shlex.join(["sh", "-c", ACTIVE_ENDPOINT, "slate7-diagnostics", str(args.peer), interface])
-            address, port = endpoint
-            if remote(args.ssh, command).strip() != f"{address}:{port}":
-                raise DiagnosticError("The live WireGuard interface does not have just the candidate peer at the fault endpoint")
+            verify_live_endpoint(args.ssh, args.peer, interface, endpoint)
             outage_test(args.ssh, args.peer, endpoint, args.outage_seconds, probe)
             set_profiles(args.ssh, tunnel_id, group_id, [args.peer])
             wait_for_peer(args.ssh, tunnel_id, interface, args.peer, probe, "Candidate recovery")
     finally:
-        print(f"Restoring configured profile order {original}", flush=True)
-        saved, default_now = get_tunnel(args.ssh)
-        if int(saved["tunnel_id"]) != tunnel_id or saved["killswitch"] is not True or default_now:
-            raise DiagnosticError("Router settings changed independently; verify both protections in the Dashboard")
-        saved_order = saved_profiles(args.ssh, tunnel_id, group_id)
-        with_candidate_first = [args.peer] + [peer for peer in original if peer != args.peer]
-        with_candidate_last = [peer for peer in original if peer != args.peer] + [args.peer]
-        if saved_order not in (original, [args.peer], with_candidate_first, with_candidate_last):
-            raise DiagnosticError("Router settings changed independently; verify the original profile list in the Dashboard")
-        saved_peer, _ = peer_state(args.ssh, tunnel_id, interface)
-        if saved_order != original or saved_peer != current:
-            set_profiles(args.ssh, tunnel_id, group_id, original)
-        wait_for_peer(args.ssh, tunnel_id, interface, current, probe, "Restoration")
-        restored, default_after = get_tunnel(args.ssh)
-        if (int(restored["tunnel_id"]) != tunnel_id or restored["killswitch"] is not True or default_after
-                or saved_profiles(args.ssh, tunnel_id, group_id) != original):
-            raise DiagnosticError("The original profile list and protection flags could not be confirmed")
+        restore_profiles(args, tunnel_id, interface, group_id, original, current, probe)
+
+
+def commanded_outage(args, tunnel, default_enabled, probe):
+    tunnel_id, interface, group_id, original, current = stock_state(args.ssh, tunnel, default_enabled)
+    if current != original[0] or args.peer == current:
+        raise DiagnosticError(f"Reconnect the first saved peer {original[0]} in the Dashboard and choose a different "
+                              f"saved peer as --peer. Currently connected: {current}")
+    verify_profile_group(args.ssh, args.peer, group_id)
+    active = peer_endpoint(args.ssh, current)
+    candidate = peer_endpoint(args.ssh, args.peer)
+    if active == candidate:
+        raise DiagnosticError("The current and candidate peers share a WireGuard endpoint")
+    verify_live_endpoint(args.ssh, current, interface, active)
+    baseline_ip = probe.public_exit()
+    if baseline_ip is None:
+        raise DiagnosticError("The LAN public IPv4 probe failed before the fault")
+    print(f"Baseline public IPv4 on peer {current}: {baseline_ip}", flush=True)
+
+    requested = False
+    try:
+        with block_endpoints(args.ssh, [active], args.outage_seconds + 15) as table:
+            started = time.monotonic()
+            deadline = started + args.outage_seconds
+            address, port = active
+            fault_element = f"nft get element inet {table} blocked " + shlex.quote(f"{{ {address} . {port} }}")
+            print(f"Endpoint block applied to peer {current}", flush=True)
+            remote(args.ssh, fault_element)
+            while time.monotonic() < started + 8:
+                https_ok = probe.https_works()
+                drops = endpoint_drops(args.ssh, table)
+                if not https_ok and drops > 0:
+                    break
+                time.sleep(0.5)
+            else:
+                raise DiagnosticError("Could not confirm both WireGuard drops and a LAN HTTPS failure before switching")
+
+            peer, _ = peer_state(args.ssh, tunnel_id, interface)
+            selected, default_now = get_tunnel(args.ssh)
+            if (peer != current or int(selected["tunnel_id"]) != tunnel_id or selected["killswitch"] is not True
+                    or default_now or saved_profiles(args.ssh, tunnel_id, group_id) != original):
+                raise DiagnosticError("Stock VPN selection or protection changed before the RPC request")
+            remote(args.ssh, fault_element)
+            if time.monotonic() >= deadline:
+                raise DiagnosticError("The fault observation window ended before the RPC request")
+            print(f"Fault confirmed: {drops} WireGuard drops and a failed LAN HTTPS probe", flush=True)
+            request_time = time.monotonic()
+            print(f"Requesting peer {args.peer} via set_tunnel at +{request_time-started:.1f}s after block", flush=True)
+            requested = True
+            set_profiles(args.ssh, tunnel_id, group_id, [args.peer])
+            print(f"RPC acknowledged after {time.monotonic()-request_time:.1f}s", flush=True)
+
+            while time.monotonic() < deadline:
+                peer, handshake = peer_state(args.ssh, tunnel_id, interface)
+                if peer == args.peer and handshake:
+                    public_ip = probe.public_exit()
+                    name = f"{args.dns_probe_prefix}rpc-{uuid.uuid4().hex[:8]}.1-1-1-1.sslip.io"
+                    dns_ok = resolve_lan(probe.dns_server, name) == ipaddress.IPv4Address("1.1.1.1")
+                    ready = time.monotonic()
+                    if public_ip and dns_ok and ready < deadline:
+                        verify_live_endpoint(args.ssh, args.peer, interface, candidate)
+                        selected, default_after = get_tunnel(args.ssh)
+                        if int(selected["tunnel_id"]) != tunnel_id or saved_profiles(args.ssh, tunnel_id, group_id) != [args.peer]:
+                            raise DiagnosticError("The saved selection does not match the requested peer")
+                        print(f"After switch: tunnel kill switch={selected['killswitch']}, "
+                              f"Enhanced Kill Switch={not default_after}", flush=True)
+                        if selected["killswitch"] is not True or default_after:
+                            raise StockTrialFailed("A kill switch was disabled after the RPC")
+                        remote(args.ssh, fault_element)
+                        if endpoint_drops(args.ssh, table) < drops:
+                            raise DiagnosticError("The WireGuard fault counter reset during the switch")
+                        if args.expected_exit_ip is not None and public_ip != args.expected_exit_ip:
+                            raise StockTrialFailed(f"Expected public IPv4 {args.expected_exit_ip}, observed {public_ip}")
+                        print(f"Commanded fallback verified while peer {current} was blocked: peer={args.peer}, "
+                              f"HTTPS=True fresh DNS=True public IPv4={public_ip}, "
+                              f"{ready-request_time:.1f}s from request, {ready-started:.1f}s from block", flush=True)
+                        return
+                print(f"Waiting for peer {args.peer}, reported peer={peer} handshake={bool(handshake)}", flush=True)
+                time.sleep(1)
+            remote(args.ssh, fault_element)
+            raise StockTrialFailed(f"Peer {args.peer} did not provide both HTTPS and fresh DNS during the block")
+    finally:
+        if requested:
+            trial_error = sys.exc_info()[1]
+            try:
+                restore_profiles(args, tunnel_id, interface, group_id, original, current, probe)
+            except (DiagnosticError, OSError, ValueError, KeyError, IndexError, subprocess.TimeoutExpired) as error:
+                if trial_error is None:
+                    raise
+                print(f"Restoration also failed: {error}", file=sys.stderr, flush=True)
+
+
+def stock_outage(args, tunnel, default_enabled, probe):
+    tunnel_id, interface, group_id, original, current = stock_state(args.ssh, tunnel, default_enabled)
+    failover = args.stock_outage == "failover"
+    if len(original) < 2:
+        raise DiagnosticError("Stock outage tests require multiple saved profiles")
+    if failover and (current != original[0] or args.peer != original[1]):
+        raise DiagnosticError(f"Reconnect saved peer {original[0]} in the Dashboard and pass --peer {original[1]}. "
+                              f"Currently connected: {current}")
+    if not failover and args.peer != current:
+        raise DiagnosticError(f"Pass the currently connected peer as --peer {current} for all-down")
+    endpoints = [peer_endpoint(args.ssh, peer) for peer in original]
+    if len(set(endpoints)) != len(endpoints):
+        raise DiagnosticError("Stock outage tests require an independent endpoint for each saved peer")
+    command = shlex.join(["sh", "-c", ACTIVE_ENDPOINT, "slate7-diagnostics", str(current), interface])
+    address, port = endpoints[original.index(current)]
+    if remote(args.ssh, command).strip() != f"{address}:{port}":
+        raise DiagnosticError("The active endpoint does not match the first saved profile")
+
+    def observe(seconds, phase):
+        outcomes = []
+        started = time.monotonic()
+        while time.monotonic() + 4 < started + seconds:
+            before, _ = peer_state(args.ssh, tunnel_id, interface)
+            https_ok = probe.https_works()
+            peer, handshake = peer_state(args.ssh, tunnel_id, interface)
+            elapsed = time.monotonic() - started
+            print(f"{phase} +{elapsed:.1f}s peer={peer} handshake={bool(handshake)} HTTPS={https_ok}", flush=True)
+            if elapsed <= seconds:
+                outcomes.append((elapsed, peer if peer == before and handshake else None, https_ok))
+            time.sleep(1)
+        time.sleep(max(0, started + seconds - time.monotonic()))
+        return outcomes
+
+    print(f"Stock {args.stock_outage}: keeping saved order {original}", flush=True)
+    with block_endpoints(args.ssh, endpoints[:1] if failover else endpoints, args.outage_seconds + 15) as table:
+        print(f"Endpoint block applied for a {args.outage_seconds}-second observation", flush=True)
+        fault = observe(args.outage_seconds, "Blocked")
+        drops = endpoint_drops(args.ssh, table)
+        print(f"Blocked WireGuard packets: {drops}", flush=True)
+    print("Endpoint block removed", flush=True)
+    recovered = observe(25, "After unblock")
+    active_after, _ = peer_state(args.ssh, tunnel_id, interface)
+    print(f"Peer after the 25-second observation: {active_after}", flush=True)
+    selected, default_after = get_tunnel(args.ssh)
+    if (int(selected["tunnel_id"]) != tunnel_id or selected["killswitch"] is not True or default_after
+            or saved_profiles(args.ssh, tunnel_id, group_id) != original):
+        raise DiagnosticError("Saved profile order or protection changed during the stock trial")
+    if not drops or not fault:
+        raise DiagnosticError("No endpoint drops or no usable observations during the fault")
+    first_recovery = next(((elapsed, peer) for elapsed, peer, https_ok in recovered if peer in original and https_ok), None)
+    if first_recovery:
+        elapsed, peer = first_recovery
+        print(f"First verified recovery after unblock: peer={peer} at +{elapsed:.1f}s", flush=True)
+    if failover:
+        first_fallback = next((elapsed for elapsed, peer, https_ok in fault if peer == args.peer and https_ok), None)
+        if first_fallback is None:
+            raise StockTrialFailed(f"Peer {args.peer} did not provide HTTPS during the {args.outage_seconds}-second block")
+        print(f"First verified fallback while blocked: peer={args.peer} at +{first_fallback:.1f}s", flush=True)
+    elif any(https_ok for _, _, https_ok in fault):
+        raise StockTrialFailed("An HTTPS probe succeeded while all saved endpoints were blocked")
+    if first_recovery is None:
+        raise StockTrialFailed("No saved peer recovered during the 25-second post-fault observation")
 
 
 def main():
@@ -340,23 +536,47 @@ def main():
     parser.add_argument("--ssh", default="slate7", help="SSH alias for the router")
     parser.add_argument("--lan", type=ipaddress.IPv4Address, help="Slate LAN IPv4 address for Mac probes")
     parser.add_argument("--peer", type=int, help="Peer ID for an optional switch-and-restore trial")
-    parser.add_argument("--outage-seconds", type=int, choices=range(20, 61), metavar="20-60",
-                        help="After connecting to the candidate, block its WireGuard UDP endpoint for a bounded trial")
+    parser.add_argument("--outage-seconds", type=int, metavar="SECONDS", help="Endpoint outage observation window")
+    parser.add_argument("--stock-outage", choices=("failover", "all-down", "commanded"),
+                        help="Observe stock recovery or request the backup through its RPC during a fault")
+    parser.add_argument("--expected-exit-ip", type=ipaddress.IPv4Address,
+                        help="Require this public IPv4 during the commanded switch")
+    parser.add_argument("--https-address", type=ipaddress.IPv4Address, help=argparse.SUPPRESS)
+    parser.add_argument("--dns-probe-prefix", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.peer is not None and (args.peer <= 0 or not args.lan):
         parser.error("--peer requires a positive ID and --lan")
     if args.outage_seconds is not None and args.peer is None:
         parser.error("--outage-seconds requires --peer")
+    if args.stock_outage and (args.peer is None or args.outage_seconds is None):
+        parser.error("--stock-outage requires --peer and --outage-seconds")
+    if args.expected_exit_ip and args.stock_outage != "commanded":
+        parser.error("--expected-exit-ip requires --stock-outage commanded")
+    if args.dns_probe_prefix is None:
+        args.dns_probe_prefix = f"slate7-{uuid.uuid4().hex[:8]}-"
+    if not re.fullmatch(r"slate7-[0-9a-f]{8}-", args.dns_probe_prefix):
+        parser.error("Invalid DNS probe prefix")
+    if args.outage_seconds is not None and not 20 <= args.outage_seconds <= (240 if args.stock_outage else 60):
+        parser.error("Outage duration must be 20–60 seconds, or up to 240 seconds for --stock-outage")
     try:
         tunnel, default_enabled = get_tunnel(args.ssh)
         print(f"Tunnel {tunnel['tunnel_id']}, tunnel kill switch={tunnel['killswitch']}, "
               f"Enhanced Kill Switch (default WAN rule disabled)={not default_enabled}", flush=True)
         print(f"WireGuard profile groups: {tunnel['via'].get('configs') or []}", flush=True)
-        show_control_hints(args.ssh)
-        probe = lan_probe(args.lan) if args.lan else None
-        if args.peer is not None:
+        if args.stock_outage != "commanded":
+            show_control_hints(args.ssh)
+        host = EXIT_PROBE_HOST if args.stock_outage == "commanded" else PROBE_HOST
+        probe = lan_probe(args.lan, host, args.https_address) if args.lan else None
+        if args.stock_outage == "commanded":
+            commanded_outage(args, tunnel, default_enabled, probe)
+        elif args.stock_outage:
+            stock_outage(args, tunnel, default_enabled, probe)
+        elif args.peer is not None:
             trial(args, tunnel, default_enabled, probe)
         return 0
+    except StockTrialFailed as error:
+        print(f"Stock trial failed: {error}", file=sys.stderr)
+        return 3
     except (DiagnosticError, subprocess.TimeoutExpired, OSError, ValueError, KeyError, IndexError) as error:
         print(f"Diagnostic stopped: {error}", file=sys.stderr)
         return 1

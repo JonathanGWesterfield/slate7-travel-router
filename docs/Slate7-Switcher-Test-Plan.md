@@ -1,12 +1,35 @@
 # Slate 7 switcher test plan
 
-Use this plan to validate the GL.iNet stock switch, the Rust selector, and the packet path on a GL-BE3600. The [selector design](Slate7-WireGuard-Selector-Design.md) defines the expected behavior. The [test tooling design](Slate7-Switcher-Test-Tooling-Design.md) specifies the harness and faults used here.
+Use this plan to validate the GL.iNet stock switch, the Rust selector, and the packet path on a GL-BE3600. The [selector design](Slate7-WireGuard-Selector-Design.md) defines the expected behavior. The [test tooling design](Slate7-Switcher-Test-Tooling-Design.md) specifies the harness and faults used here. Run the [firmware capability tests](Slate7-Firmware-Capability-Tests.md) first to determine which functions can stay with the firmware and installed utilities.
 
 ## Stock baseline already measured
 
 The automated run on November 27, 2026 exercised `2004 → 2001 → 2004` with both stock kill switches enabled. Ethernet carried the WireGuard traffic. The Slate captured both `eth0` and `sta1` and reported zero kernel drops. Neither capture showed a direct HTTPS connection attempt or a fresh test DNS query. The WireGuard rule counted 499 drops during about 25 seconds of blocked transport. All eight scheduled HTTPS probes failed, and 11 fresh DNS probes returned no answer during the confirmed block. Both probes first passed 13.3 seconds into the candidate check and 11.3 seconds into the restoration check. Those are phase-relative readiness samples. Measure interruption of existing flows separately.
 
 The Slate also sent direct `time.cloudflare.com` lookups on both WANs. Treat these as observed stock background traffic. For a custom guard, classify any required clock bootstrap traffic explicitly and check that LAN-triggered DNS cannot use its exception. The stock result covers an established IPv4 WireGuard outage and sampled new connections. Independent on-link capture, a switch to an already unreachable target, and active Repeater failover are pending. Keep the stock captures in the ignored `diagnostics/local/` directory for comparison.
+
+### Stock ordered fallback
+
+Both runs on November 27, 2026 kept the saved order `[2004, 2001, 2003]` and both stock kill switches enabled. Peer `2004` (`Wireguard-US-FL#187`) remained reported throughout each block. Both Slate-side WAN captures had zero kernel drops and zero direct matches for the test probes in both runs.
+
+| Run | Packets dropped to `2004` | Continuous probes in the confirmed outage | First verified HTTPS recovery |
+|---|---:|---|---|
+| 90 seconds (`leak-test.lkm88dq0`) | 1,948 | 37 HTTPS failures, 38 fresh DNS queries with no answer | Peer `2001`, 5.7 seconds after unblock |
+| 180 seconds (`leak-test.wksgyt0b`) | 3,771 | 78 HTTPS failures, 78 fresh DNS queries with no answer | Peer `2001`, 5.7 seconds after unblock |
+
+The 180-second run also recorded 52 failed diagnostic HTTPS samples and saw outbound WireGuard traffic to `2001` on `eth0` only after block removal. Peer `2001` remained active at the end of the 25-second recovery observation in both runs. Stock ordered fallback missed both recovery windows on this firmware and topology. This establishes a lower bound on the observed stock outage. The longest tested block was 180 seconds. The [capability test procedure](Slate7-Firmware-Capability-Tests.md#180-second-stock-fallback-follow-up) reproduces the extended run.
+
+### Dashboard switch during the fault
+
+In the manual trial on November 27, 2026 (`leak-test.xhvonhsu`), the operator selected `Wireguard-US-NY#692` (`2001`) during the 180-second block on `Wireguard-US-FL#187` (`2004`). The diagnostic first reported `2001` at +9.2 seconds and verified HTTPS at +18.0 seconds after the block started. Continuous HTTPS and fresh DNS first succeeded around +17 seconds. Ethernet captured WireGuard traffic to `2001` during the block. The fault counted 124 drops, and both WAN captures had zero direct matches for the test probes. The Dashboard click time was unrecorded, so these measurements describe elapsed time from the fault.
+
+The automatic-fallback runner reported an inconclusive result because its combined check for unchanged saved order and protection flags failed after the manual change. The capture and probe evidence establishes recovery while `2004` was still blocked. Check both protection flags separately in the commanded trial.
+
+### Loopback RPC switch during the fault
+
+The [commanded failover trial](Slate7-Firmware-Capability-Tests.md#commanded-failover-with-the-original-peer-blocked) passed on November 27, 2026 (`leak-test.rzg_m54y`). The Slate acknowledged the `set_tunnel` call in 0.3 seconds. Peer `2001` provided HTTPS and fresh DNS 13.8 seconds after the request, or 16.9 seconds after the block began. The public IPv4 changed, both kill switches read back enabled, and both Slate-side captures had zero direct matches for the test probes. The script restored `[2004, 2001, 2003]` and verified connectivity on `2004`.
+
+For recovery targets within 180 seconds, treat stock ordered fallback as unqualified under this fault. Start the Rust implementation behind the [loopback RPC adapter](Slate7-WireGuard-Selector-Design.md#stock-vpn-adapter). Use the same fault and captures to compare the binary and measure acknowledgment separately from network recovery. In host tests, exercise a slow or unresponsive web server and a timed-out request that applies late. Require serialized reconciliation and accurate status before another switch. A future direct backend needs the same live acceptance case with Nginx unavailable on an isolated setup.
 
 ## Test environments
 
@@ -56,6 +79,7 @@ Run probes before the action, throughout the transition or fault, and after rest
 | Stage and case | Action | Pass condition |
 |---|---|---|
 | Stock and shortcut switch | Start with healthy A, select B, then restore A. Repeat with B already blocked at selection, and with B blocked only after it is established. | Healthy switches reach the intended exit with fresh DNS. Unavailable B produces no direct client egress, and restoration is verified. Capture the behavior of the existing flow and preserve local administration. |
+| Commanded fallback under fault | Start with healthy `2004`. Block its endpoint, confirm the fault, and explicitly request `2001` through the stock RPC. Repeat through the Rust control path when available. Keep the fault in place through verification. | LAN HTTPS and fresh DNS recover on the expected VPN exit while `2004` is still blocked. Packet captures show no direct test traffic, and LAN admin remains reachable. Measure fault-to-request and request-to-recovery times separately. |
 | Candidate isolation | Run a download and a marked UDP stream over A while probing B. Repeat with a bad key, unreachable B, a shared or missing route, and a stale probe result. | Candidate traffic uses its own verified path. A's exit and DNS stay stable during candidate testing. Invalid candidates never become the client path. |
 | Protected startup and switch | Boot with a healthy pinned profile, an unavailable pin, and an invalid clock. Switch healthy A → B → A. Repeat with B's resolver verification failing and with A also failing rollback. | Gates open only for a verified route and resolver. The observed exit and status agree. Failed rollback leaves client egress closed, with `RECOVERING` for pending DNS cleanup or `UNVERIFIED` for unconfirmed guard closure as applicable. |
 | Fixed outage and interface loss | Block the selected endpoint while a healthy alternative exists. Repeat with active tunnel or route deletion. | Retry the selected profile, close client egress during the fault, and recover only on the selected profile after successful validation. |

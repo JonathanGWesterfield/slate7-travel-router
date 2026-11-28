@@ -1,0 +1,32 @@
+Slate-side captures on eth0, sta1. Results: /Users/jgwesterfield/Documents/slate7-trael-router/diagnostics/local/slate7-leak-runs/leak-test.rzg_m54y
+HTTPS IPv4: 104.26.12.205
+DNS name prefix: slate7-53f07df2-
+Logs: /Users/jgwesterfield/Documents/slate7-trael-router/diagnostics/local/slate7-leak-runs/leak-test.rzg_m54y/trial.doeySp
+2026-11-28T01:50:08Z Tunnel 9007, tunnel kill switch=True, Enhanced Kill Switch (default WAN rule disabled)=True
+2026-11-28T01:50:08Z WireGuard profile groups: [{'id_list': [2004, 2001, 2003], 'group_id': 834}]
+2026-11-28T01:50:08Z LAN baseline: DNS answered and pinned IPv4 HTTPS succeeded
+2026-11-28T01:50:10Z Baseline public IPv4 on peer 2004: 146.70.183.174
+2026-11-28T01:50:10Z Endpoint block applied to peer 2004
+2026-11-28T01:50:13Z Fault confirmed: 10 WireGuard drops and a failed LAN HTTPS probe
+2026-11-28T01:50:13Z Requesting peer 2001 via set_tunnel at +3.1s after block
+2026-11-28T01:50:14Z RPC acknowledged after 0.3s
+2026-11-28T01:50:14Z Waiting for peer 2001, reported peer=2001 handshake=False
+2026-11-28T01:50:15Z Waiting for peer 2001, reported peer=2001 handshake=False
+2026-11-28T01:50:16Z Waiting for peer 2001, reported peer=2001 handshake=False
+2026-11-28T01:50:18Z Waiting for peer 2001, reported peer=2001 handshake=False
+2026-11-28T01:50:19Z Waiting for peer 2001, reported peer=2001 handshake=False
+2026-11-28T01:50:20Z Waiting for peer 2001, reported peer=2001 handshake=False
+2026-11-28T01:50:21Z Waiting for peer 2001, reported peer=2001 handshake=False
+2026-11-28T01:50:25Z Waiting for peer 2001, reported peer=2001 handshake=True
+2026-11-28T01:50:28Z After switch: tunnel kill switch=True, Enhanced Kill Switch=True
+2026-11-28T01:50:28Z Commanded fallback verified while peer 2004 was blocked: peer=2001, HTTPS=True fresh DNS=True public IPv4=149.40.49.18, 13.8s from request, 16.9s from block
+2026-11-28T01:50:29Z Restoring configured profile order [2004, 2001, 2003]
+2026-11-28T01:50:30Z Restoration +0.7s peer=2004 handshake=pending HTTPS=True DNS=True
+2026-11-28T01:50:34Z Restoration +4.3s peer=2004 handshake=pending HTTPS=True DNS=False
+2026-11-28T01:50:37Z Restoration +7.6s peer=2004 handshake=pending HTTPS=False DNS=False
+2026-11-28T01:50:39Z Restoration +10.0s peer=2004 handshake=seen HTTPS=False DNS=True
+2026-11-28T01:50:41Z Restoration +11.6s peer=2004 handshake=seen HTTPS=True DNS=True
+Capture location: Slate-side
+eth0: direct HTTPS SYNs=0, direct DNS probes=0, candidate WireGuard packets=666, Slate packets seen=True, clean capture=True
+sta1: direct HTTPS SYNs=0, direct DNS probes=0, candidate WireGuard packets=0, Slate packets seen=True, clean capture=True
+No bypass observed for the sampled IPv4 HTTPS and plaintext DNS probes.
