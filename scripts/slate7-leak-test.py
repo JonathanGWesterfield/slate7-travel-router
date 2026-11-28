@@ -105,10 +105,14 @@ class Capture:
             self.process.wait()
 
     def count(self, display_filter):
-        matches = subprocess.check_output(
-            [TSHARK, "-n", "-r", str(self.pcap), "-Y", display_filter, "-T", "fields", "-e", "frame.number"],
-            text=True, timeout=20)
-        return len(matches.splitlines())
+        return count_packets(self.pcap, display_filter)
+
+
+def count_packets(pcap, display_filter):
+    matches = subprocess.check_output(
+        [TSHARK, "-n", "-r", str(pcap), "-Y", display_filter, "-T", "fields", "-e", "frame.number"],
+        text=True, timeout=20)
+    return len(matches.splitlines())
 
 
 def analyze(directory, captures, uplinks, candidate, trial_status, capture_complete, independent):

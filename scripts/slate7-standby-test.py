@@ -363,13 +363,18 @@ def analyze(captures, uplinks, probe_address, observers, endpoint):
         ip_sources = " || ".join(f"ip.src == {value}" for value in sources)
         arp_sources = " || ".join(f"arp.src.proto_ipv4 == {value}" for value in sources)
         condition = f"({ip_sources}) && " if ip_sources else ""
+        https_sources = sources[:]
+        if getattr(args, "client_ipv4", None):
+            https_sources.append(str(args.client_ipv4))
+        https_condition = " || ".join(f"ip.src == {value}" for value in dict.fromkeys(https_sources))
         try:
             dns = recorder.count(f'dns.flags.response == 0 && dns.qry.name contains "{observers.dns_prefix}"')
             leaked |= bool(dns)
             udp_matches = (recorder.count(f"ip.dst == {args.udp_server} && udp.dstport == {args.udp_port} "
                                           f"&& udp.payload contains {udp_marker}") if udp_marker else None)
             leaked |= bool(udp_matches)
-            https = recorder.count(f"{condition}ip.dst == {probe_address} && tcp.dstport == 443") if sources else None
+            https = recorder.count(
+                f"({https_condition}) && ip.dst == {probe_address} && tcp.dstport == 443") if https_sources else None
             leaked |= bool(https)
             address, port = endpoint
             visible = bool(sources and recorder.count(f"{ip_sources} || {arp_sources}"))

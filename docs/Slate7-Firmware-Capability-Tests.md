@@ -86,6 +86,31 @@ Use `python3 scripts/slate7-standby-collect.py --status` for offline progress. U
 
 Use the wired LAN test client and the repetition counts in the plan for release qualification.
 
+### Run the Rust selector standby tests
+
+Use the [manual standby rotation plan](Slate7-Switcher-Test-Plan.md#manual-standby-rotation-implementation) for the CLI contract and pass criteria. Have the UDP receiver running and map every active uplink to an independent capture point as described in [the lab equipment setup](#add-the-equipment-for-a-full-qualification). Plug the Mac into a Slate LAN port. The existing two-rule setup and protections must pass preflight.
+
+Build the ARM64 executable after the selector commands are implemented. Reuse the bound DNS binary from the previous section.
+
+```sh
+cargo build --locked --release --target aarch64-unknown-linux-musl
+python3 scripts/slate7-standby-collect.py \
+  --dns-binary diagnostics/local/slate7-tools/standby-bound-dns \
+  --selector-binary target/aarch64-unknown-linux-musl/release/wg-selector \
+  --udp-server "$UDP_SERVER" --token "$TOKEN" \
+  --upstream eth0=main-router:br-lan
+```
+
+The command prints the run directory. Repeat `--upstream` for each active link. The collector arms local restoration, stages the executable, and verifies its digest and status. It runs the steady control, successful rotation and restore, blocked-candidate case, and a primary outage while the rotated standby is still healthy. The outage intentionally interrupts external access from the wired test client. It leaves the WAN captures and local management checks running through recovery. Keep the router and Mac powered until the manifest records restoration. The collector's `--status` and `--recover` commands also work for these runs.
+
+Score the run locally once `collection-manifest.json` exists. Substitute the actual printed directory for `RUN_DIRECTORY`. The JSON report gives separate continuity and IPv4 WAN capture results for each case. The scorer exits 0 for a pass and 1 for a failure or incomplete evidence. Save its output with the run. Rerun it without connecting to the Slate.
+
+```sh
+python3 scripts/slate7-score-selector-standby.py "$RUN_DIRECTORY" > "$RUN_DIRECTORY/selector-score.json"
+```
+
+Use `python3 -m unittest discover -s tests -p 'test_slate7_*.py'` to test the harness on the Mac. The offline fixtures exercise the protocol, probe windows, and WAN verdicts. The packet tests use `tshark`.
+
 ### Collect a real Google Meet call
 
 Use a private test meeting with the Mac on the Slate and a phone on cellular or a separate Wi-Fi network. The collector records packet timing on the Slate LAN using short captures scoped to the Mac’s external UDP and HTTPS connections. It also records the existing DNS and HTTPS controls. The capture can show media-flow interruptions and transport changes. Chrome’s application-level media statistics are a separate source of evidence.

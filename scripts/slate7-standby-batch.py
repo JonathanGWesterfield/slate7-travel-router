@@ -88,7 +88,7 @@ class RouterGuard:
     def refresh(self):
         while not self.stop.wait(8):
             try:
-                self.command("heartbeat")
+                self.command("heartbeat", timeout=34)
             except lab.ERRORS as error:
                 self.failed.set()
                 log(f"Rollback heartbeat stopped: {error}")

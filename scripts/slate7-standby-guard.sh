@@ -41,6 +41,11 @@ active() {
         [ "$1" -lt "$(cat deadline)" ] && [ "$1" -lt "$(cat lease)" ]
 }
 
+renew_lease() {
+    printf '%s\n' "$(($1 + 35))" > lease.new
+    mv lease.new lease
+}
+
 restore() {
     [ ! -f restored ] || return 0
     owns_claim || return 1
@@ -105,15 +110,18 @@ case "$1" in
         : > rollback-failed
         exit 1
         ;;
-    heartbeat|write|runtime|restore)
+    heartbeat|write|runtime|selector|restore)
         exec 9>rpc.lock
-        flock -w 12 9
+        # A heartbeat can arrive while the bounded selector command holds the lock.
+        case "$1" in
+            heartbeat) flock -w 28 9 ;;
+            *) flock -w 12 9 ;;
+        esac
         case "$1" in
             heartbeat)
                 now=$(uptime_seconds)
                 active "$now"
-                printf '%s\n' "$((now + 35))" > lease.new
-                mv lease.new lease
+                renew_lease "$now"
                 ;;
             write)
                 now=$(uptime_seconds)
@@ -125,6 +133,24 @@ case "$1" in
                 active "$(uptime_seconds)"
                 shift
                 sh ./standby-runtime.sh "$@"
+                ;;
+            selector)
+                now=$(uptime_seconds)
+                active "$now"
+                shift
+                case "$1" in
+                    standby)
+                        [ "$#" = 5 ] && [ "$2" = rotate ] && [ "$3" = --peer ] && [ "$5" = --json ] || exit 2
+                        case "$4" in ''|*[!0-9]*) exit 2 ;; esac
+                        # Arm recovery before invoking the build under test.
+                        [ -s runtime-original.conf ] && [ -s runtime-device ] || exit 1
+                        : > runtime-dirty
+                        renew_lease "$now"
+                        ;;
+                    --version|status) ;;
+                    *) exit 2 ;;
+                esac
+                timeout -s KILL 25 ./wg-selector "$@"
                 ;;
             restore) restore ;;
         esac

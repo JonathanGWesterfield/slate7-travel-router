@@ -109,6 +109,48 @@ Record each request, acknowledgment, live verification, first failed and recover
 
 If the proposed operation keeps FL#187 healthy through both rotation cases, advance it to promotion and full traffic-protection qualification. If the stock operations available on this firmware all disrupt primary DNS, scope the fallback to standby rotation and its effect on the primary resolver. Repeat this lab before enabling Auto. [Design decision](Slate7-WireGuard-Selector-Design.md#1-design-decision) · [Implementation sequence and release gates](Slate7-WireGuard-Selector-Design.md#7-implementation-sequence-and-release-gates)
 
+### Manual standby rotation implementation
+
+The first Rust standby milestone covers read-only status and a synchronous, operator-requested standby rotation. GL.iNet owns both client policies and the kill switches. Start with FL#187 serving the LAN and NY#692 saved on the standby. Use NY#441 as the challenger. The November 28 lab observed continuous Meet media and working LAN DNS during the experimental runtime swap, and repeated DNS timeouts during stock rotation. Use the [selector-specific runner](Slate7-Firmware-Capability-Tests.md#run-the-rust-selector-standby-tests) to exercise the binary with the same observers.
+
+#### CLI contract for the test driver
+
+| Command | Contract |
+|---|---|
+| `wg-selector --version` | Return the build version. The collector separately checks the SHA-256 of the binary staged on the Slate. |
+| `wg-selector status --json` | Exit 0 and return one JSON object containing `primary` and `standby`. Each contains numeric `tunnel_id`, `saved_peer`, and `live_peer`, plus the interface name in `interface`. The status command reads current router state. |
+| `wg-selector standby rotate --peer ID --json` | The synchronous command selects a saved profile in the live standby interface. Exit 0 with `{"outcome":"verified","peer":2003,"exit":"149.102.226.200"}` only after live peer, endpoint and bound IPv4 exit verification. The same command accepts the saved standby ID to restore it. |
+| Candidate fails the bound health check | Exit 3 with `{"outcome":"rejected","peer":2003}` only after restoring and revalidating the original standby. Other errors use another nonzero exit code. Bound the synchronous command and all helpers. Any uncertain write requires readback and reconciliation before the next write. |
+
+The collector cross-checks status against Dashboard and WireGuard reads, verifies the candidate and restored exits independently, and arms the router-local snapshot before running the first mutating command. Keep a successful swap active long enough to observe the primary. Stage keys only on the Slate and exclude them from test logs and status.
+
+#### Host tests to add with the Rust adapter
+
+Run `cargo test --locked` using the existing [fake router and Mockall tests](../tests/selector-transitions.rs). Use a fake clock or a synchronization barrier for timing-sensitive cases. Assert the modeled effective state and the sequence of writes and reads.
+
+| Case | Expected result |
+|---|---|
+| Saved and live peers agree, then diverge | Status reports both values and their interface. A standby swap reads back the candidate and reports a verified result only after the bound exit succeeds. The primary, Dashboard scope, and protection flags are unchanged. |
+| Invalid candidate or preflight | Reject an incompatible interface configuration, credentials shared with the primary, an unexpected saved or live peer, or protections that cannot be verified. The command issues zero writes. |
+| Failure before and after a write | Health failure restores the old standby and verifies it before reporting rejection. Failed restoration or an unverified peer yields an error. Exercise write, verification, cleanup, cancellation, and deadline failures. |
+| Timed-out write and late apply | Hold the first completion past the deadline and let it apply late. Reject competing writes while the outcome is uncertain. Read the effective peer and policy before rollback or another operation. Exercise a changed uplink during the pending operation. |
+
+#### Hardware acceptance
+
+| Case | Evidence required |
+|---|---|
+| No change | Fresh LAN DNS and pinned HTTPS succeed, the wired Mac sees the FL#187 exit, and the controlled UDP stream establishes a baseline. |
+| Healthy rotation and restoration | Run NY#692 → NY#441 → NY#692 through the staged Rust binary. Confirm candidate and restored runtime identities and exits. During the full window, require the FL#187 exit, zero fresh LAN DNS or pinned HTTPS failures, no resolver restart, and a maximum UDP reply gap of 0.5 seconds. Compare UDP sequence loss with the steady baseline. |
+| Unavailable candidate | Block only NY#441 and record a positive drop count. The selector reports rejection and the harness verifies NY#692 restored while NY#441 is still blocked. Apply the same primary continuity checks. |
+| Primary fails after healthy standby rotation | Leave verified NY#441 active on the standby, then block only FL#187's transport. Require positive drops and confirm NY#441 remains reachable through its bound probe. During the block, fresh LAN DNS and HTTPS fail and the existing UDP probe stream receives no replies for packets sent under the fault. Confirm wired admin access and zero clear probe packets on the WAN. Unblock FL#187, verify its exit and fresh DNS, and restore NY#692. |
+| WAN protection and admin access | Capture off the Slate on every active uplink before the case and through restoration. Confirm capture visibility and WireGuard transport. Require zero matching direct HTTPS, fresh DNS, or identified UDP packets and continued wired access to the Slate. Score HTTPS packets with both the Slate's WAN source addresses and the test client's original IPv4 address. Cover IPv6, alternate DNS transports, and other topologies separately under the release plan. |
+
+Run one paired comparison on Ethernet first and repeat each protected transition at least three times per applicable topology before release. Use the same starting state, workload and probes for stock and selector reference runs. Keep acknowledgments, verification, and recovery timestamps separate. Missing UDP, capture coverage, or exercised fault evidence leaves the affected case inconclusive.
+
+#### Promotion and recovery follow-up
+
+Use the same observers for the next test driver. Promote NY#441 after a runtime swap while the saved standby still points to NY#692. Confirm the applied LAN policy, live peer, expected HTTPS exit, and fresh DNS on the promoted path. This catches a policy apply that reloads the saved peer instead of retaining the tested peer. Record reconnect time separately from rotation continuity. Block the candidate immediately before promotion, immediately after promotion, and then block both paths. Verify the previous primary before reopening it and confirm local access when both paths fail. Exercise selector or worker death with a pending mutation, using the existing lease test as the lab rollback reference. To enable Auto, use real paired benchmark samples on the same uplink and verify the throughput floors, responsiveness margin, and final bound health check.
+
 ## Test environments
 
 | Environment | Setup | Evidence |

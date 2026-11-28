@@ -4,6 +4,7 @@
 import argparse
 import base64
 from contextlib import ExitStack, contextmanager, nullcontext
+import hashlib
 import importlib
 import ipaddress
 import json
@@ -25,6 +26,8 @@ HOST = batch.HOST
 GROUPS = (("no-change", "stock-rotation"), ("standby-only-rotation", "unavailable-candidate"),
           ("promotion", "rejected-promotion"))
 MEET_GROUPS = (("no-change", "standby-only-rotation"),)
+PRIMARY_FAULT_CASE = "primary-fault-after-rotation"
+SELECTOR_GROUPS = (("no-change", "standby-only-rotation", "unavailable-candidate", PRIMARY_FAULT_CASE),)
 MEET_READY_SECONDS = 120
 
 
@@ -200,6 +203,8 @@ def collect(directory, args, probe, control):
     observer = Evidence(directory, args, probe, control)
     router_snapshot(directory, "before")
     captures = []
+    recorders = {}
+    active_at_end = {}
     try:
         with ExitStack() as cleanup:
             uplinks = capture.uplink_addresses(capture.router(capture.DEFAULT_ROUTES))
@@ -209,7 +214,9 @@ def collect(directory, args, probe, control):
                 recorder = capture.Capture(directory, link, host, device)
                 cleanup.callback(recorder.stop)
                 recorder.wait_ready()
-                captures.append({"link": link, "host": host, "device": device, "source_addresses": sorted(uplinks[link])})
+                recorders[link] = recorder
+                captures.append({"link": link, "host": host, "device": device, "source_addresses": sorted(uplinks[link]),
+                                 "independent": link in points})
             if control:
                 _, device, resolver = control
                 recorder = capture.Capture(directory, "primary-dns", HOST, device,
@@ -223,6 +230,7 @@ def collect(directory, args, probe, control):
                 recorder.wait_ready()
                 observer.event("Meet client capture started", interface=device, packet_filter=packet_filter)
             observer.event("capture started", captures=captures, dns_prefix=observer.dns_prefix,
+                           lan=str(args.lan), client_ipv4=getattr(args, "selector_client_ipv4", None),
                            primary_exit=str(args.primary_exit), pinned_https=str(args.probe_ip),
                            udp_server=str(args.udp_server) if args.udp_server else None, udp_port=args.udp_port)
             cleanup.callback(observer.close)
@@ -230,13 +238,17 @@ def collect(directory, args, probe, control):
             try:
                 yield observer
             finally:
+                active_at_end = {link: recorder.process.poll() is None for link, recorder in recorders.items()}
                 observer.event("observation ended")
     finally:
         try:
             router_snapshot(directory, "after")
         except lab.ERRORS as error:
             observer.errors.append(f"Final observation: {error}")
-        write_json(directory / "collection.json", {"observer_errors": observer.errors, "operation_errors": observer.failures})
+        write_json(directory / "collection.json", {"observer_errors": observer.errors, "operation_errors": observer.failures,
+                                                  "captures_active_at_end": active_at_end,
+                                                  "capture_exit_codes": {link: recorder.process.returncode
+                                                                         for link, recorder in recorders.items()}})
 
 
 def runtime_command(guard, *args):
@@ -255,13 +267,129 @@ def sample_bound(standby, probe_ip):
         return {"error": str(error)}
 
 
+def selector_request(guard, *argv):
+    command = shlex.join(["sh", f"{guard.remote_dir}/guard.sh", "selector", *argv])
+    return request(command, seconds=40)
+
+
+def selector_payload(response):
+    try:
+        result = json.loads(response["stdout"])
+    except json.JSONDecodeError as error:
+        raise lab.Failed("Selector command did not return valid JSON") from error
+    if not isinstance(result, dict):
+        raise lab.Failed("Selector command did not return a JSON object")
+    return result
+
+
+def selector_status(guard, primary, standby, live_peer):
+    response = selector_request(guard, "status", "--json")
+    if response["exit_code"] != 0:
+        raise ValueError(f"Selector status exited {response['exit_code']}")
+    status = selector_payload(response)
+    for role, tunnel, expected in (("primary", primary, primary.peer), ("standby", standby, live_peer)):
+        fields = {"tunnel_id": tunnel.id, "interface": tunnel.device, "saved_peer": tunnel.peer, "live_peer": expected}
+        if not isinstance(status.get(role), dict) or any(status[role].get(key) != value for key, value in fields.items()):
+            raise lab.Failed(f"Selector status disagrees with expected {role} state")
+    return status
+
+
+def selector_rotate(guard, peer, observer, rejected=False):
+    response = selector_request(guard, "standby", "rotate", "--peer", str(peer), "--json")
+    observer.event("selector command returned", peer=peer, exit_code=response["exit_code"])
+    if response["exit_code"] == 255:
+        raise ValueError("SSH connection to the selector failed")
+    if response["exit_code"] != (3 if rejected else 0):
+        raise lab.Failed(f"Selector exited {response['exit_code']} for standby peer {peer}")
+    result = selector_payload(response)
+    if result.get("outcome") != ("rejected" if rejected else "verified") or result.get("peer") != peer:
+        raise lab.Failed(f"Unexpected selector outcome for standby peer {peer}")
+    if rejected:
+        return None
+    try:
+        return ipaddress.IPv4Address(result["exit"])
+    except (KeyError, ipaddress.AddressValueError) as error:
+        raise lab.Failed(f"Selector did not return a valid IPv4 exit for standby peer {peer}") from error
+
+
+def stage_runtime_restore(guard, primary, standby, peer, endpoint):
+    guard.upload("standby-runtime.sh", (capture.SCRIPTS / "slate7-standby-runtime.sh").read_text())
+    runtime_command(guard, "prepare", standby.device, primary.device, str(standby.peer), str(peer),
+                    str(standby.group), f"{endpoint[0]}:{endpoint[1]}")
+
+
+def primary_fault_after_rotation(args, primary, standby, endpoints, expected_standby_exit, observer):
+    endpoint = endpoints[primary.peer]
+    observer.event("selector protection window ends")
+    with stock.block_endpoints(HOST, [endpoint], 35) as table:
+        observer.event("primary fault observation begins")
+        standby_exit = live_candidate(standby, args.peer, endpoints[args.peer], args.probe_ip)
+        if standby_exit != expected_standby_exit:
+            raise lab.Failed("Standby exit changed during the primary fault")
+        observer.event("standby reachable during primary fault", peer=args.peer, exit=str(standby_exit))
+        time.sleep(12)
+        observer.event("primary fault counter", drops=stock.endpoint_drops(HOST, table))
+        observer.event("primary fault observation ends")
+
+    def primary_recovered():
+        name = f"{observer.dns_prefix}recovery-{secrets.token_hex(5)}.1-1-1-1.sslip.io"
+        return (observer.probe.public_exit() == args.primary_exit
+                and stock.resolve_lan(args.lan, name) == ipaddress.IPv4Address("1.1.1.1"))
+
+    batch.wait_for(primary_recovered, "The primary exit and fresh DNS did not recover after unblocking")
+    lab.check_live(primary, endpoint)
+    observer.event("selector recovery window begins")
+
+
+def selector_standby(args, guard, endpoints, observer, blocked, primary_fault=False):
+    starting = lab.snapshot(args)
+    _, primary, standby = starting
+    endpoint = endpoints[args.peer]
+    stage_runtime_restore(guard, primary, standby, args.peer, endpoint)
+    observer.event("selector protection window begins")
+    fault = stock.block_endpoints(HOST, [endpoint], 65) if blocked else nullcontext()
+    with fault as table:
+        observer.event("request standby-only change", peer=args.peer, candidate_blocked=blocked)
+        try:
+            reported_exit = selector_rotate(guard, args.peer, observer, rejected=blocked)
+        finally:
+            if blocked:
+                observer.event("fault counter", drops=stock.endpoint_drops(HOST, table))
+        if blocked:
+            # Check restoration while the candidate remains blocked.
+            observer.event("candidate rejected", peer=args.peer)
+        else:
+            actual_exit = live_candidate(standby, args.peer, endpoint, args.probe_ip)
+            if actual_exit != reported_exit or actual_exit == args.primary_exit:
+                raise lab.Failed("Selector and independent candidate exit checks disagree")
+            if lab.snapshot(args) != starting:
+                raise lab.Failed("Dashboard policy changed while the candidate was active")
+            lab.check_live(primary, endpoints[primary.peer])
+            selector_status(guard, primary, standby, args.peer)
+            observer.event("candidate live path", peer=args.peer, exit=str(actual_exit))
+            time.sleep(lab.OBSERVE_SECONDS)
+            if primary_fault:
+                primary_fault_after_rotation(args, primary, standby, endpoints, actual_exit, observer)
+            observer.event("request standby restore", peer=standby.peer)
+            reported_exit = selector_rotate(guard, standby.peer, observer)
+        restored = live_candidate(standby, standby.peer, endpoints[standby.peer], args.probe_ip)
+        if restored != args.test_exit or (not blocked and restored != reported_exit):
+            raise lab.Failed("Standby did not restore the expected exit")
+        if lab.snapshot(args) != starting:
+            raise lab.Failed("Dashboard policy changed during standby rotation")
+        lab.check_live(primary, endpoints[primary.peer])
+        selector_status(guard, primary, standby, standby.peer)
+        runtime_command(guard, "confirm-restored")
+        observer.event("standby live path restored", peer=standby.peer, exit=str(restored))
+        time.sleep(lab.OBSERVE_SECONDS)
+    observer.event("selector recovery window ends" if primary_fault else "selector protection window ends")
+
+
 def standby_only(args, guard, endpoints, observer, blocked):
     starting = lab.snapshot(args)
     _, primary, standby = starting
-    guard.upload("standby-runtime.sh", (capture.SCRIPTS / "slate7-standby-runtime.sh").read_text())
     endpoint = endpoints[args.peer]
-    runtime_command(guard, "prepare", standby.device, primary.device, str(standby.peer), str(args.peer),
-                    str(standby.group), f"{endpoint[0]}:{endpoint[1]}")
+    stage_runtime_restore(guard, primary, standby, args.peer, endpoint)
     fault = stock.block_endpoints(HOST, [endpoint], 65) if blocked else nullcontext()
     with fault as table:
         if lab.snapshot(args) != starting:
@@ -318,15 +446,21 @@ def record_case(name, directory, args, guard, probe, endpoints, control, test_ex
         if name == "no-change":
             observer.event("begin no-change window")
             time.sleep(args.control_seconds)
+            observer.event("end no-change window")
         elif name == "stock-rotation":
             case = argparse.Namespace(**vars(args))
             case.scenario = "rotate"
             case.test_exit = None
             lab.rotate(case, lab.snapshot(args), endpoints, args.probe_ip, test_exit, observer)
+        elif name == PRIMARY_FAULT_CASE:
+            selector_standby(args, guard, endpoints, observer, blocked=False, primary_fault=True)
         elif name in ("standby-only-rotation", "unavailable-candidate"):
-            standby_only(args, guard, endpoints, observer, blocked=name == "unavailable-candidate")
+            drive = selector_standby if args.selector_binary else standby_only
+            drive(args, guard, endpoints, observer, blocked=name == "unavailable-candidate")
         else:
             promotion(args, endpoints, test_exit, observer, rejected=name == "rejected-promotion")
+        if args.selector_binary:
+            time.sleep(1)
 
 
 def recovery_child(directory, args):
@@ -398,6 +532,26 @@ def group_run(args, directory, original, probe, endpoints, primary, standby, nam
     try:
         control = stage_control(guard, original, args)
         test_exit = batch.prepare(args, guard, probe, endpoints, primary, standby)
+        if args.selector_binary:
+            args.test_exit = test_exit
+            selector = args.selector_binary.read_bytes()
+            digest = hashlib.sha256(selector).hexdigest()
+            payload = base64.b64encode(selector).decode()
+            path = shlex.quote(f"{guard.remote_dir}/wg-selector")
+            stock.remote(HOST, f"umask 077; base64 -d > {path} && chmod 700 {path}", payload=payload)
+            remote_digest = stock.remote(HOST, f"sha256sum {path}").split()[0]
+            if remote_digest != digest:
+                raise ValueError("The staged selector digest does not match the local build")
+            version = selector_request(guard, "--version")
+            if version["exit_code"] != 0 or not version["stdout"].strip():
+                raise ValueError("The staged selector did not report its version")
+            _, initial_primary, initial_standby = lab.snapshot(args)
+            write_json(directory / "selector-build.json", {"sha256": digest, "version": version["stdout"].strip()})
+            try:
+                selector_status(guard, initial_primary, initial_standby, initial_standby.peer)
+            except lab.Failed as error:
+                state["no-change"] = {"collected": False, "execution_error": str(error), "expectation_failed": True}
+                raise
         if args.meet:
             batch.log(f"READY FOR MEET. Waiting up to {MEET_READY_SECONDS} seconds for both devices to join")
             batch.wait_for((directory / "meet-ready").is_file, "Meet readiness timed out", seconds=MEET_READY_SECONDS)
@@ -408,6 +562,9 @@ def group_run(args, directory, original, probe, endpoints, primary, standby, nam
                 state[name] = {"collected": True}
             except lab.ERRORS as error:
                 state[name] = {"collected": False, "execution_error": str(error)}
+                if args.selector_binary:
+                    state[name]["expectation_failed"] = isinstance(error, lab.Failed)
+                    raise ValueError("Selector case halted for guarded recovery") from error
             if guard.failed.is_set() or args.change_tunnel.uncertain:
                 raise ValueError("Run halted this group for protected recovery after losing control")
             _, primary_live, standby_live = lab.snapshot(args)
@@ -424,9 +581,10 @@ def group_run(args, directory, original, probe, endpoints, primary, standby, nam
 def worker(args, directory):
     signal.signal(signal.SIGALRM, batch.interrupted)
     signal.signal(signal.SIGTERM, batch.interrupted)
-    groups = MEET_GROUPS if args.meet else GROUPS
+    groups = SELECTOR_GROUPS if args.selector_binary else MEET_GROUPS if args.meet else GROUPS
     cases = {name: {"collected": False} for group in groups for name in group}
-    if not args.meet:
+    full_bench = not args.meet and not args.selector_binary
+    if full_bench:
         cases.update({"late-apply-fixture": {"collected": False}, "local-recovery": {"collected": False}})
     missing_by_scope = {
         "call_continuity": [] if args.udp_server or args.meet else ["controlled UDP receiver"],
@@ -438,12 +596,15 @@ def worker(args, directory):
     errors = []
     restored = None
     try:
-        if not args.meet:
+        if full_bench:
             late_apply_fixture(directory)
             cases["late-apply-fixture"]["collected"] = True
         original, probe, endpoints, primary, standby = batch.preflight(args, directory)
+        if args.selector_binary:
+            args.selector_client_ipv4 = str(batch.client_ipv4(probe))
         write_json(directory / "starting-rules.json", batch.baseline_fields(original))
         write_json(directory / "inputs.json", {"endpoints": {peer: [str(address), port] for peer, (address, port) in endpoints.items()},
+                                               "primary_peer": args.primary_peer,
                                                "udp_token": args.token,
                                                "firmware": stock.remote(HOST, "cat /etc/glversion").strip()})
         for names in groups:
@@ -453,7 +614,7 @@ def worker(args, directory):
                 group_run(args, directory, original, probe, endpoints, primary, standby, names, cases)
             except (batch.StopBatch, *lab.ERRORS) as error:
                 errors.append({"group": names, "error": str(error)})
-        if not args.meet:
+        if full_bench:
             recovery = directory / "recovery-guard"
             recovery.mkdir()
             write_json(recovery / "starting-rules.json", batch.baseline_fields(original))
@@ -462,14 +623,16 @@ def worker(args, directory):
                 cases["local-recovery"] = {"collected": True}
             except lab.ERRORS as error:
                 cases["local-recovery"] = {"collected": False, "execution_error": str(error)}
-        restored = batch.baseline_fields(stock.rpc(HOST, "get_tunnel", {})) == batch.baseline_fields(original)
-        if restored:
+        if batch.baseline_fields(stock.rpc(HOST, "get_tunnel", {})) == batch.baseline_fields(original):
             batch.wait_for(lambda: probe.public_exit() == args.primary_exit, "Original client exit did not verify")
+            restored = True
+        else:
+            restored = False
     except (KeyboardInterrupt, batch.StopBatch, *lab.ERRORS) as error:
         errors.append({"error": str(error)})
     finally:
         write_json(directory / "collection-manifest.json", {
-            "mode": "google-meet" if args.meet else "standby-isolation",
+            "mode": "selector-standby" if args.selector_binary else "google-meet" if args.meet else "standby-isolation",
             "cases": cases, "missing_evidence": missing, "missing_evidence_by_scope": missing_by_scope,
             "ipv6_probe_requested": args.ipv6_target is not None,
             "settings_verified_restored": restored, "execution_errors": errors,
@@ -480,6 +643,7 @@ def worker(args, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dns-binary", type=Path, help="AArch64 Linux executable built from slate7-bound-dns.c")
+    parser.add_argument("--selector-binary", type=Path, help="Run the rotation cases through this ARM64 selector build")
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--recovery-worker", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--primary-tunnel", type=int, default=9007)
@@ -533,6 +697,10 @@ def main():
     if not args.dns_binary or not args.dns_binary.is_file():
         parser.error("Supply the cross-compiled --dns-binary")
     args.dns_binary = args.dns_binary.resolve()
+    if args.selector_binary:
+        if not args.selector_binary.is_file() or args.meet or args.qualifying_measurements:
+            parser.error("--selector-binary requires a file and runs only the standby rotation cases")
+        args.selector_binary = args.selector_binary.resolve()
     if bool(args.udp_server) != bool(args.token):
         parser.error("Supply both --udp-server and --token")
     if args.qualifying_measurements and not args.qualifying_measurements.is_file():

@@ -82,5 +82,13 @@ case "$1" in
         [ "$(wg show "$device" peers)" = "$(cat runtime-original-peer)" ]
         rm runtime-dirty
         ;;
+    confirm-restored)
+        device=$(cat runtime-device)
+        if [ "$(wg showconf "$device")" != "$(cat runtime-original.conf)" ]; then
+            printf '%s\n' 'The original standby runtime configuration was not restored' >&2
+            exit 1
+        fi
+        rm -f runtime-dirty
+        ;;
     *) exit 2 ;;
 esac
