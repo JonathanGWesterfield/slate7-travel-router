@@ -1,11 +1,11 @@
 #!/bin/sh
-# Inspect an independent Linux observer for the Slate 7 WAN tests.
+# Inspect an independent macOS or Linux observer for the Slate 7 WAN tests.
 set -eu
 
 usage() {
     cat <<'EOF'
-This host observes the Slate's WAN packets. The Mac stays on Slate LAN Wi-Fi,
-runs the selector and fault cases, and collects the pcaps over SSH.
+This host observes the Slate's WAN packets. The controller stays on Slate LAN
+Wi-Fi, runs the selector and fault cases, and collects the pcaps over SSH.
 
   sh scripts/slate7-capture-host.sh list
   sh scripts/slate7-capture-host.sh check INTERFACE SLATE_WAN_IPV4 GATEWAY_IPV4
@@ -25,22 +25,57 @@ reject() {
     exit 1
 }
 
+host_os=$(uname -s)
+case "$host_os" in
+    Darwin|Linux) ;;
+    *) reject "Use a macOS or Linux capture host" ;;
+esac
+
+boot_id() {
+    case "$host_os" in
+        Darwin) sysctl -n kern.bootsessionuuid ;;
+        Linux) cat /proc/sys/kernel/random/boot_id ;;
+    esac
+}
+
 check_interface() {
     case "$1" in ''|*[!a-zA-Z0-9_.-]*|-*) reject "Invalid capture interface" ;; esac
     command -v tcpdump >/dev/null || reject "Install tcpdump on the capture host"
+}
+
+directory_owner() {
+    case "$host_os" in
+        Darwin) stat -f %u "$1" ;;
+        Linux) stat -c %u "$1" ;;
+    esac
 }
 
 check_directory() {
     case "$1" in /tmp/slate7-capture.*) ;; *) reject "Invalid capture directory" ;; esac
     suffix=${1#/tmp/slate7-capture.}
     case "$suffix" in ''|*[!a-zA-Z0-9]*) reject "Invalid capture directory" ;; esac
-    [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %u "$1")" = "$(id -u)" ] ||
+    [ -d "$1" ] && [ ! -L "$1" ] && [ "$(directory_owner "$1")" = "$(id -u)" ] ||
         reject "Capture directory belongs to another host account or no longer exists"
 }
 
 uptime_seconds() {
-    read -r seconds rest < /proc/uptime
-    printf '%s\n' "${seconds%.*}"
+    case "$host_os" in
+        Darwin)
+            /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC \
+                -e 'print int(clock_gettime(CLOCK_MONOTONIC)), "\n";'
+            ;;
+        Linux)
+            read -r seconds rest < /proc/uptime
+            printf '%s\n' "${seconds%.*}"
+            ;;
+    esac
+}
+
+check_packet() {
+    case "$host_os" in
+        Darwin) /usr/bin/perl -e 'alarm shift; exec @ARGV or die "Cannot start $ARGV[0]: $!\n";' 20 tcpdump "$@" ;;
+        Linux) timeout 20 tcpdump "$@" ;;
+    esac
 }
 
 ipv4() {
@@ -55,7 +90,7 @@ case "${1-}" in
         [ "$#" -eq 1 ] || { usage >&2; exit 2; }
         command -v tcpdump >/dev/null || reject "Install tcpdump on the capture host"
         printf 'Capture host boot ID: '
-        cat /proc/sys/kernel/random/boot_id
+        boot_id
         tcpdump -D
         ;;
     check)
@@ -69,12 +104,13 @@ case "${1-}" in
             exit 2
         fi
         printf 'Waiting up to 20 seconds for Slate unicast IPv4 on %s\n' "$iface" >&2
-        timeout 20 tcpdump -nn -c 1 -i "$iface" "src host $source and dst host $gateway and icmp[icmptype] = icmp-echo"
+        check_packet -nn -c 1 -i "$iface" "src host $source and dst host $gateway and icmp[icmptype] = icmp-echo"
         ;;
     start)
         [ "$#" -eq 4 ] || exit 2
         check_interface "$2"
-        [ -n "$3" ] && [ "$(cat /proc/sys/kernel/random/boot_id)" != "$3" ] ||
+        observer_boot_id=$(boot_id)
+        [ -n "$observer_boot_id" ] && [ -n "$3" ] && [ "$observer_boot_id" != "$3" ] ||
             reject "An independent capture cannot run on the Slate"
         umask 077
         directory=$(mktemp -d /tmp/slate7-capture.XXXXXX)
