@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "name": "standby-rotation",
+  "driver": "stock",
+  "lan": "192.168.8.1",
+  "client_interface": "en5",
+  "primary_tunnel": 101,
+  "standby_tunnel": 102,
+  "candidate_peer": 1003,
+  "primary_exit": "198.51.100.1",
+  "standby_exit": "198.51.100.2",
+  "candidate_exit": "198.51.100.3",
+  "fault": "none",
+  "links": ["eth0=upstream-ap:eth1"],
+  "phases": [
+    {"name": "baseline", "active_links": ["eth0"], "observe_seconds": 5, "deadline_seconds": 15},
+    {"name": "candidate", "active_links": ["eth0"], "observe_seconds": 5, "deadline_seconds": 45},
+    {"name": "restored", "active_links": ["eth0"], "observe_seconds": 5, "deadline_seconds": 60}
+  ]
+}

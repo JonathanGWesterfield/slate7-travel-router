@@ -42,12 +42,14 @@ Provide two scenario drivers over the same observers. The stock driver uses the 
 
 An explicit switch scenario requests `mode vpn-fixed` for the selected profile. For two-tunnel Auto, observe the active LAN assignment, test-tunnel rotation, bound benchmarks, final candidate health check, promotion, and reuse of the old primary. Inject candidate failure before rotation or after the benchmark completes. The wired observer verifies that the primary exit and DNS hold during rotation and verifies the new exit after promotion. An independent upstream capture checks for bypass throughout. After the MVP, add ranked outage failover scenarios that observe reconnect attempts and candidate order. Each driver owns restoration for the state it changed. Preserve an offline analysis entry point so captures can be replayed without SSH, `sudo`, or another live transition.
 
-Proposed command forms for the extended runner are below. The scenario contains its topology and capture mappings. The current stock form in the test plan is available today.
+The shared runner currently covers one standby rotation, with an optional candidate endpoint block. Copy the [sanitized scenario](../examples/slate7-standby-scenario.json) into `diagnostics/local/` and fill in the wired Mac interface, tunnel and peer IDs, expected exits, and distinct independent capture mappings. Start with both tunnel protections enabled, the primary serving the Mac, and the standby enabled and scoped to other MAC addresses. List each phase's active WAN links, observation time, and deadline. Set `fault` to `candidate-endpoint` and `candidate_exit` to `null` for the blocked-candidate case.
 
 ```sh
-python3 scripts/slate7-leak-test.py --scenario diagnostics/local/two-tunnel-auto.json
-python3 scripts/slate7-leak-test.py --analyze diagnostics/local/slate7-leak-runs/RUN_DIRECTORY
+python3 scripts/slate7-leak-test.py --scenario diagnostics/local/standby-scenario.json
+python3 scripts/slate7-leak-test.py --analyze diagnostics/local/slate7-scenarios/RUN_DIRECTORY
 ```
+
+Set `driver` to `selector` and pass `--selector-binary PATH` to stage the existing ARM64 selector in the router's guarded run directory. Both drivers retain WAN captures and pinned HTTPS and fresh DNS observations through rollback and verification. The scorer reopens saved captures, retains positive frame references from partial files, and writes a verdict for the sampled standby scenario. The existing stock command and manual standby qualifier still use their original entry points.
 
 ### Firmware qualification runs
 

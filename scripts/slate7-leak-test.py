@@ -2,8 +2,10 @@
 """Capture and check IPv4 HTTPS and DNS during a Slate 7 profile switch and endpoint outage."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+import fcntl
 import ipaddress
+import importlib
 import os
 from pathlib import Path
 import re
@@ -160,7 +162,24 @@ def analyze(directory, captures, uplinks, candidate, trial_status, capture_compl
     return int(leaked or incomplete or not capture_complete or trial_status != 0 or not candidate_seen)
 
 
+@contextmanager
+def local_lab_lock():
+    directory = SCRIPTS.parent / "diagnostics/local"
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "slate7-lab.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("Another Slate lab session is active in this checkout") from error
+        yield
+
+
 def run(args):
+    with local_lab_lock():
+        return run_stock_trial(args)
+
+
+def run_stock_trial(args):
     if not Path(TSHARK).is_file():
         raise ValueError("tshark must be available on the Mac to check the captures")
     routes = router(DEFAULT_ROUTES)
@@ -214,7 +233,11 @@ def run(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    if any(option.partition("=")[0] in ("--scenario", "--analyze") for option in sys.argv[1:]):
+        return importlib.import_module("slate7-scenario").main(sys.argv[1:])
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Use --scenario FILE or --analyze DIRECTORY for shared standby scenarios.")
     parser.add_argument("--peer", required=True, type=int,
                         help="Expected alternate peer ID, or the connected peer for all-down")
     parser.add_argument("--lan", type=ipaddress.IPv4Address, default=ipaddress.IPv4Address("192.168.8.1"))
