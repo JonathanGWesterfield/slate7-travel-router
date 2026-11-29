@@ -1,3 +1,4 @@
+pub mod benchmark;
 pub mod benchmark_sample;
 mod child_process;
 pub mod daemon;
