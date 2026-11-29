@@ -161,6 +161,14 @@ Use the same observers for the next test driver. Promote NY#441 after a runtime 
 
 Run the relevant hardware cases with Ethernet as the only uplink, Repeater as the only uplink, and both present for explicit failover tests. Cover the guest network when enabled. Record offload and acceleration state and match the intended deployment. The first custom release uses the disabled settings specified in the selector design. Use distinct controlled endpoints for faults and establish the expected public exit for each profile before comparing them. If two exits share a public IP, use peer and slot evidence to disambiguate.
 
+### Run the Linux routing and process fixtures
+
+In a disposable Linux VM, run `scripts/slate7-linux-fixtures.sh` as root with Cargo, iproute2, util-linux, nftables, dnsmasq and dig available. The launcher builds the test before entering private network, mount and PID namespaces. It runs the cases serially. It exits 77 on an unsupported host or when a prerequisite is missing.
+
+The fixture uses a LAN namespace and two synthetic upstream paths. Each upstream answers the same DNS address with a different response. The tests independently observe Linux routes, LAN forwarding, a live dnsmasq resolver and its managed upstream file. Cases cover a healthy route switch, a failed upstream resolver, a kernel-rejected rollback, a canceled transition after it applied changes, and process-group cleanup for stalled and orphaned helpers. The synthetic paths exercise the controller through a test adapter independent of Slate firmware.
+
+On a Mac, run `cargo test --locked --test slate7-linux` for the portable process tests. The real network cases require the Linux launcher. Record Linux fixture results separately from the wired Slate hardware qualification.
+
 ## Firmware upgrade qualification
 
 Run the short contract smoke on the first boot of each candidate firmware on the isolated Slate. Run the full gate before promoting that firmware to the primary LAN. Compare the candidate with the last qualified firmware using the same selector binary, two provisioned test profiles, and the same traffic and capture setup. For a settings-preserving upgrade, snapshot the tunnel and protections beforehand and check the migrated state before reconfiguring the lab. Record the model, firmware version, release and build, and selector revision or binary digest. Use GL-BE3600 `4.10.3 release1 build 1132` as the initial stock reference. The measured trials above provide part of that baseline.
