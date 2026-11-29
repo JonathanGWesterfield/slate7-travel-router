@@ -90,23 +90,22 @@ Use the wired LAN test client and the repetition counts in the plan for release 
 
 Use the [manual standby rotation plan](Slate7-Switcher-Test-Plan.md#manual-standby-rotation-implementation) for the CLI contract and pass criteria. Have the UDP receiver running and map every active uplink to an independent capture point as described in [the lab equipment setup](#add-the-equipment-for-a-full-qualification). Plug the Mac into a Slate LAN port. The existing two-rule setup and protections must pass preflight.
 
-Build the ARM64 executable after the selector commands are implemented. Reuse the bound DNS binary from the previous section.
+Run the lab from the repo root. Substitute your receiver IPv4 in `UDP_SERVER`, use the receiver's token, and repeat `--upstream` for each active link.
 
 ```sh
-cargo build --locked --release --target aarch64-unknown-linux-musl
-python3 scripts/slate7-standby-collect.py \
-  --dns-binary diagnostics/local/slate7-tools/standby-bound-dns \
-  --selector-binary target/aarch64-unknown-linux-musl/release/wg-selector \
+python3 scripts/slate7-standby-collect.py --qualify-selector \
   --udp-server "$UDP_SERVER" --token "$TOKEN" \
   --upstream eth0=main-router:br-lan
 ```
 
-The command prints the run directory. Repeat `--upstream` for each active link. The collector arms local restoration, stages the executable, and verifies its digest and status. It runs the steady control, successful rotation and restore, blocked-candidate case, and a primary outage while the rotated standby is still healthy. The outage intentionally interrupts external access from the wired test client. It leaves the WAN captures and local management checks running through recovery. Keep the router and Mac powered until the manifest records restoration. The collector's `--status` and `--recover` commands also work for these runs.
+This builds the ARM64 Rust selector and DNS helper, checks that the UDP receiver replies, and streams progress to the terminal. Use `--selector-binary PATH` or `--dns-binary PATH` to use an existing ARM64 build. The collector arms local restoration, stages the executable, and verifies its digest and status. It runs the steady control, successful rotation and restore, blocked-candidate case, and a primary outage while the rotated standby remains healthy. The outage intentionally interrupts external access from the wired test client. The WAN captures and local management checks run through recovery.
 
-Score the run locally once `collection-manifest.json` exists. Substitute the actual printed directory for `RUN_DIRECTORY`. The JSON report gives separate continuity and IPv4 WAN capture results for each case. The scorer exits 0 for a pass and 1 for a failure or incomplete evidence. Save its output with the run. Rerun it without connecting to the Slate.
+The command prints the run directory and saves `selector-score.json` there. The report gives separate continuity and IPv4 WAN capture results for each case. The command exits 0 for a pass and 1 for a failure or incomplete evidence. Ctrl-C asks the worker to stop and waits for guarded restoration. Use `--status` from another terminal to inspect progress, or `--recover` to request restoration. Keep the router and Mac powered through cleanup.
+
+Rescore saved evidence offline with the printed run directory.
 
 ```sh
-python3 scripts/slate7-score-selector-standby.py "$RUN_DIRECTORY" > "$RUN_DIRECTORY/selector-score.json"
+python3 scripts/slate7-score-selector-standby.py "$RUN_DIRECTORY"
 ```
 
 Use `python3 -m unittest discover -s tests -p 'test_slate7_*.py'` to test the harness on the Mac. The offline fixtures exercise the protocol, probe windows, and WAN verdicts. The packet tests use `tshark`.

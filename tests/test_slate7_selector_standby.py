@@ -1,5 +1,6 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import importlib
+import io
 import ipaddress
 import json
 import os
@@ -144,6 +145,91 @@ class SelectorDriverTests(unittest.TestCase):
             (directory / "effective.conf").write_text("original state\n")
             subprocess.run(command, cwd=directory, env=env, check=True)
             self.assertFalse(marker.exists())
+
+
+class QualificationCommandTests(unittest.TestCase):
+    def test_missing_equipment_arguments_fail_before_launching(self):
+        with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
+            collector.main(["--qualify-selector"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("requires --udp-server, --token, and independent --upstream", errors.getvalue())
+
+    def test_default_build_paths_and_overrides(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            target = (directory / "cargo-output").resolve()
+            args = SimpleNamespace(selector_binary=None, dns_binary=None)
+            with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target)}), patch.object(collector.subprocess, "run") as run:
+                argv = collector.qualification_build_args(args, directory)
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_args_list[0].args[0][-2:], ["--target-dir", str(target)])
+                self.assertEqual(argv, ["--selector-binary", str(target / collector.SELECTOR_TARGET / "release/wg-selector"),
+                                        "--dns-binary", str(directory / "standby-bound-dns")])
+                run.reset_mock()
+                args.selector_binary = target / "custom-selector"
+                args.dns_binary = directory / "custom-dns"
+                self.assertEqual(collector.qualification_build_args(args, directory), [])
+                run.assert_not_called()
+
+    def test_qualification_forwards_arguments_and_saves_verdict(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            binary = directory / "selector"
+            helper = directory / "dns"
+            binary.touch()
+            helper.touch()
+            argv = ["--qualify-selector", "--selector-binary", str(binary), "--dns-binary", str(helper),
+                    "--udp-server", UDP, "--token", TOKEN, "--upstream", "eth0=upstream:br-lan"]
+            child = Mock(returncode=0)
+            summary = scorer.result(["standby-only-rotation"], [], cases={
+                "standby-only-rotation": scorer.result(["Direct test traffic on WAN"], [])})
+            scored = subprocess.CompletedProcess([], 1, stdout=json.dumps(summary), stderr="")
+            with patch.object(collector.batch, "ROOT", directory), \
+                 patch.object(collector, "CAFFEINATE", directory / "no-caffeinate"), \
+                 patch.object(collector, "launch_worker", return_value=child) as launch, \
+                 patch.object(collector, "follow_worker", return_value=False) as follow, \
+                 patch.object(collector.subprocess, "run", return_value=scored), redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(collector.main(argv), 1)
+            run_directory, forwarded = launch.call_args.args
+            self.assertEqual(forwarded, argv)
+            self.assertEqual(launch.call_args.kwargs, {"detached": False})
+            follow.assert_called_once_with(child, run_directory)
+            self.assertEqual(scorer.json_file(run_directory / "selector-score.json"), summary)
+            self.assertIn("Direct test traffic on WAN", stdout.getvalue())
+
+    def test_ctrl_c_requests_stop_once_and_waits_for_worker(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "progress.log").write_text("Running\n")
+            worker = Mock()
+            worker.wait.side_effect = [KeyboardInterrupt, subprocess.TimeoutExpired([], 1), 0]
+            with redirect_stdout(io.StringIO()) as stdout:
+                self.assertTrue(collector.follow_worker(worker, directory))
+        worker.terminate.assert_called_once()
+        self.assertEqual(worker.wait.call_count, 3)
+        self.assertIn("waiting for guarded restoration", stdout.getvalue())
+
+    def test_udp_preflight_requires_a_matching_reply(self):
+        args = SimpleNamespace(udp_server=UDP, udp_port=5207, token=TOKEN)
+
+        def reply(server, port, token, stop, record):
+            self.assertEqual((server, port, token), (UDP, 5207, TOKEN))
+            record("reply", 1.0, 1)
+            self.assertTrue(stop.is_set())
+
+        with patch.object(collector.batch.udp, "observe", reply):
+            collector.check_udp_receiver(args)
+        with patch.object(collector.batch.udp, "observe"), self.assertRaisesRegex(ValueError, "No reply from UDP receiver"):
+            collector.check_udp_receiver(args)
+
+    def test_scoring_retains_preflight_error_before_inputs_exist(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            collector.write_json(directory / "collection-manifest.json", {
+                "mode": "selector-standby", "execution_errors": [{"error": "No reply from UDP receiver"}]})
+            summary = scorer.score(directory)
+        self.assertEqual(summary["verdict"], "INCONCLUSIVE")
+        self.assertEqual(summary["missing"], ["No reply from UDP receiver"])
 
 
 class ScorerTests(unittest.TestCase):

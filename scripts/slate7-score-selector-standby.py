@@ -258,6 +258,9 @@ def score(directory):
     manifest = json_file(directory / "collection-manifest.json")
     if manifest["mode"] != "selector-standby":
         raise ValueError("Select a run collected with --selector-binary")
+    collector_errors = [entry["error"] for entry in manifest["execution_errors"]]
+    if not (directory / "inputs.json").is_file():
+        return result([], collector_errors or ["Collection stopped before recording the lab inputs"], cases={})
     inputs = json_file(directory / "inputs.json")
     cases = {name: score_case(directory / name, manifest["cases"].get(name, {"collected": False}), inputs)
              for name in collector.SELECTOR_GROUPS[0]}
@@ -267,8 +270,7 @@ def score(directory):
         failures.append("Original router settings did not verify after restoration")
     elif manifest["settings_verified_restored"] is not True:
         missing.append("Original router settings and primary exit did not verify after restoration")
-    if manifest["execution_errors"]:
-        missing.append("The collector reported execution errors")
+    missing.extend(collector_errors)
     if not (directory / "selector-build.json").is_file():
         missing.append("No verified selector build identity")
     return result(failures, missing, cases=cases)

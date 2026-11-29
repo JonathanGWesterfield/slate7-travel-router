@@ -1,6 +1,6 @@
 # Slate 7 travel router
 
-The [selector MVP](docs/Slate7-WireGuard-Selector-Design.md#two-tunnel-mvp) uses a primary Proton WireGuard tunnel for LAN traffic and a reusable test tunnel for saved challengers. It starts with throughput floors of 30 Mb/s download and 9 Mb/s upload and favors responsiveness once both are met. The Rust package currently contains the Direct and VPN Fixed transition prototype, fake-runner tests, and a `--version` smoke command. The operational switcher and automatic benchmarking are planned.
+The [selector MVP](docs/Slate7-WireGuard-Selector-Design.md#two-tunnel-mvp) uses a primary Proton WireGuard tunnel for LAN traffic and a reusable test tunnel for saved challengers. It starts with throughput floors of 30 Mb/s download and 9 Mb/s upload and favors responsiveness once both are met. The Rust CLI implements manual standby rotation and reports saved and live peers separately. Automatic promotion and benchmarking are planned.
 
 The [switcher test plan](docs/Slate7-Switcher-Test-Plan.md) lists the stock baseline, test cases, and release gates. The [test tooling design](docs/Slate7-Switcher-Test-Tooling-Design.md) describes how to extend the capture runner for repeatable selector and fault tests.
 
@@ -11,7 +11,8 @@ The [firmware capability tests](docs/Slate7-Firmware-Capability-Tests.md) give r
 | Path | Purpose |
 |---|---|
 | [`src/main.rs`](src/main.rs) | Executable entry point. |
-| [`src/lib.rs`](src/lib.rs) | Exports the selector module. |
+| [`src/standby.rs`](src/standby.rs) | Manual rotation, verification, and recovery. |
+| [`src/standby/slate.rs`](src/standby/slate.rs) | Slate firmware and live WireGuard adapter. |
 | [`src/selector.rs`](src/selector.rs) | Controller and mode transitions. |
 | [`tests/selector-transitions.rs`](tests/selector-transitions.rs) | Transition regression tests using Mockall and a fake router. |
 
@@ -51,6 +52,18 @@ ssh slate7 /tmp/slate7-build/tests/selector-transitions
 ```
 
 You can also pass explicit executable paths to the script to copy them to `/tmp/slate7-build/`.
+
+### Qualify standby rotation
+
+On the Slate, `wg-selector status --json` reads the saved and live peer assignments for both running tunnels. `wg-selector standby rotate --peer ID --json` updates the runtime standby on a protected, pinned two-tunnel configuration. It returns exit 0 after verifying the peer, endpoint, and tunnel-bound IPv4 exit, or exit 3 after an unhealthy candidate is rolled back and the previous standby is revalidated.
+
+From a wired Mac on the isolated Slate LAN, start the UDP receiver and map each active uplink to an independent capture. The following command builds the ARM64 tools, runs the rotation and fault cases, and saves the verdict. [Lab setup instructions](docs/Slate7-Firmware-Capability-Tests.md#run-the-rust-selector-standby-tests)
+
+```sh
+python3 scripts/slate7-standby-collect.py --qualify-selector \
+  --udp-server "$UDP_SERVER" --token "$TOKEN" \
+  --upstream eth0=main-router:br-lan
+```
 
 ## Stock VPN diagnostics
 

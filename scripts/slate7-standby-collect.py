@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect raw standby isolation evidence in a background job. No results are scored."""
+"""Collect standby isolation evidence or run and score the IPv4 selector qualification."""
 
 import argparse
 import base64
@@ -23,6 +23,9 @@ import time
 batch = importlib.import_module("slate7-standby-batch")
 lab, stock, capture = batch.lab, batch.stock, batch.capture
 HOST = batch.HOST
+REPO = capture.SCRIPTS.parent
+SELECTOR_TARGET = "aarch64-unknown-linux-musl"
+CAFFEINATE = Path("/usr/bin/caffeinate")
 GROUPS = (("no-change", "stock-rotation"), ("standby-only-rotation", "unavailable-candidate"),
           ("promotion", "rejected-promotion"))
 MEET_GROUPS = (("no-change", "standby-only-rotation"),)
@@ -172,6 +175,27 @@ def stage_control(guard, original, args):
     target = shlex.quote(binary)
     stock.remote(HOST, f"umask 077; base64 -d > {target} && chmod 700 {target}", payload=payload)
     return binary, device, resolver
+
+
+def check_udp_receiver(args):
+    stop = threading.Event()
+    replied = False
+
+    def record(kind, _timestamp, _sequence):
+        nonlocal replied
+        if kind == "reply":
+            replied = True
+            stop.set()
+
+    timer = threading.Timer(3, stop.set)
+    timer.start()
+    try:
+        batch.udp.observe(args.udp_server, args.udp_port, args.token, stop, record)
+    finally:
+        timer.cancel()
+        timer.join()
+    if not replied:
+        raise ValueError(f"No reply from UDP receiver {args.udp_server}:{args.udp_port}; check the receiver and token")
 
 
 def router_snapshot(directory, suffix):
@@ -600,6 +624,8 @@ def worker(args, directory):
             late_apply_fixture(directory)
             cases["late-apply-fixture"]["collected"] = True
         original, probe, endpoints, primary, standby = batch.preflight(args, directory)
+        if args.qualify_selector:
+            check_udp_receiver(args)
         if args.selector_binary:
             args.selector_client_ipv4 = str(batch.client_ipv4(probe))
         write_json(directory / "starting-rules.json", batch.baseline_fields(original))
@@ -640,7 +666,87 @@ def worker(args, directory):
         batch.log("Collection stopped. Raw evidence and collection status are on disk")
 
 
-def main():
+def launch_worker(directory, argv, *, detached=True):
+    command = [sys.executable, "-u", str(Path(__file__).resolve()), *argv, "--worker", str(directory)]
+    if detached and CAFFEINATE.is_file():
+        command = [str(CAFFEINATE), "-i", *command]
+    with (directory / "progress.log").open("a") as output:
+        return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+
+
+def qualification_build_args(args, directory):
+    build_args = []
+    if not args.selector_binary:
+        target_dir = (REPO / (os.environ.get("CARGO_TARGET_DIR") or "target")).resolve()
+        subprocess.run(["cargo", "build", "--locked", "--release", "--target", SELECTOR_TARGET,
+                        "--target-dir", str(target_dir)], cwd=REPO, check=True)
+        build_args.extend(["--selector-binary", str(target_dir / SELECTOR_TARGET / "release/wg-selector")])
+    if not args.dns_binary:
+        dns_binary = directory / "standby-bound-dns"
+        subprocess.run(["aarch64-linux-musl-gcc", "-Os", "-static", str(capture.SCRIPTS / "slate7-bound-dns.c"),
+                        "-o", str(dns_binary)], check=True)
+        build_args.extend(["--dns-binary", str(dns_binary)])
+    return build_args
+
+
+def follow_worker(process, directory):
+    interrupted = False
+    with (directory / "progress.log").open() as progress:
+        while True:
+            try:
+                print(progress.read(), end="", flush=True)
+                process.wait(timeout=1)
+                print(progress.read(), end="", flush=True)
+                return interrupted
+            except subprocess.TimeoutExpired:
+                continue
+            except KeyboardInterrupt:
+                if not interrupted:
+                    print("\nStopping the collector and waiting for guarded restoration.", flush=True)
+                    process.terminate()
+                    interrupted = True
+
+
+def qualify_selector(args, directory, argv):
+    print(f"Run directory  {directory}", flush=True)
+    (directory / "progress.log").write_text("Preparing ARM64 qualification tools\n")
+    child = launch_worker(directory, [*argv, *qualification_build_args(args, directory)], detached=False)
+    if CAFFEINATE.is_file():
+        try:
+            subprocess.Popen([str(CAFFEINATE), "-i", "-w", str(child.pid)], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as error:
+            print(f"Could not start caffeinate. Keep the Mac awake through the run. {error}", file=sys.stderr)
+    interrupted = follow_worker(child, directory)
+    scored = subprocess.run([sys.executable, str(capture.SCRIPTS / "slate7-score-selector-standby.py"), str(directory)],
+                            capture_output=True, text=True)
+    if scored.stderr:
+        print(scored.stderr, end="", file=sys.stderr)
+    summary = json.loads(scored.stdout)
+    if child.returncode:
+        summary["missing"].append(f"Collector exited with status {child.returncode}. See progress.log")
+        if summary["verdict"] == "PASS":
+            summary["verdict"] = "INCONCLUSIVE"
+    report = directory / "selector-score.json"
+    write_json(report, summary)
+    print(f"{summary['verdict']} · {report}")
+    cases = summary.get("cases", {})
+    for name, case in cases.items():
+        print(f"  {case['verdict']}  {name}")
+        details = case["failures"] or case["missing"]
+        if details:
+            print(f"    {details[0]}")
+    for detail in summary["failures"] + summary["missing"]:
+        if detail not in cases:
+            print(f"  {detail}")
+    if interrupted:
+        return 130
+    return int(scored.returncode != 0 or child.returncode != 0)
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dns-binary", type=Path, help="AArch64 Linux executable built from slate7-bound-dns.c")
     parser.add_argument("--selector-binary", type=Path, help="Run the rotation cases through this ARM64 selector build")
@@ -663,10 +769,12 @@ def main():
     parser.add_argument("--lan-network", type=ipaddress.IPv4Network, default=ipaddress.IPv4Network("192.168.8.0/24"))
     parser.set_defaults(seconds=batch.WAIT, max_udp_gap=0.5)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--qualify-selector", action="store_true",
+                       help="Build the ARM64 tools, run the IPv4 selector lab, and save the verdict")
     modes.add_argument("--status", action="store_true", help="Read local collection progress without Internet access")
     modes.add_argument("--recover", action="store_true", help="Ask the Slate to restore the active collection group")
     modes.add_argument("--meet-ready", action="store_true", help="Signal the waiting collector that both devices have joined")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.status or args.recover or args.meet_ready:
         runs = list(batch.ROOT.glob("isolation.*"))
         if not runs:
@@ -694,9 +802,18 @@ def main():
     if args.recovery_worker:
         recovery_child(args.recovery_worker, args)
         return
-    if not args.dns_binary or not args.dns_binary.is_file():
+    if args.qualify_selector:
+        if not args.udp_server or not args.token or not args.upstream:
+            parser.error("--qualify-selector requires --udp-server, --token, and independent --upstream mappings")
+        if args.meet or args.qualifying_measurements:
+            parser.error("--qualify-selector runs the IPv4 standby rotation cases")
+        if args.worker and not args.selector_binary:
+            parser.error("The qualification worker requires the built --selector-binary")
+    build_tools = args.qualify_selector and not args.worker
+    if (not args.dns_binary and not build_tools) or (args.dns_binary and not args.dns_binary.is_file()):
         parser.error("Supply the cross-compiled --dns-binary")
-    args.dns_binary = args.dns_binary.resolve()
+    if args.dns_binary:
+        args.dns_binary = args.dns_binary.resolve()
     if args.selector_binary:
         if not args.selector_binary.is_file() or args.meet or args.qualifying_measurements:
             parser.error("--selector-binary requires a file and runs only the standby rotation cases")
@@ -712,13 +829,16 @@ def main():
         return
     batch.ROOT.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="isolation.", dir=batch.ROOT))
-    command = [sys.executable, "-u", str(Path(__file__).resolve()), *sys.argv[1:], "--worker", str(directory)]
-    if Path("/usr/bin/caffeinate").is_file():
-        command = ["/usr/bin/caffeinate", "-i", *command]
-    with (directory / "progress.log").open("w") as output:
-        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+    if args.qualify_selector:
+        try:
+            return qualify_selector(args, directory, argv)
+        except lab.ERRORS as error:
+            with (directory / "progress.log").open("a") as progress:
+                print(f"Selector qualification could not complete. {error}", file=progress)
+            parser.exit(1, f"Selector qualification could not complete: {error}\n")
+    launch_worker(directory, argv)
     print(directory)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
