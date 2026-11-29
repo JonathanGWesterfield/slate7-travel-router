@@ -1,6 +1,8 @@
 mod command;
 mod slate;
 
+pub(crate) use slate::fixed::{reconcile as reconcile_fixed, select as select_fixed};
+
 use std::net::Ipv4Addr;
 
 type Result<T> = std::result::Result<T, String>;
@@ -12,6 +14,7 @@ pub fn status() -> Result<u8> {
 
 pub fn rotate(peer: u32) -> Result<u8> {
     let mut router = slate::Slate::lock()?;
+    slate::fixed::ensure_idle()?;
     match rotate_with(&mut router, peer)? {
         Outcome::Verified(exit) => {
             println!(r#"{{"outcome":"verified","peer":{peer},"exit":"{exit}"}}"#);

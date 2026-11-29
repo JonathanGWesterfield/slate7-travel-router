@@ -25,6 +25,7 @@ SSH = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
        "-o", "ServerAliveInterval=3", "-o", "ServerAliveCountMax=1", "--"]
 DEFAULT_ROUTES = "ip -4 route show table main default"
 DEVICE = r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
+BOOT_ID = "/proc/sys/kernel/random/boot_id"
 # Keep the remote recorder attached to the controller's input so it can flush
 # and exit when the SSH channel closes, including on an interrupted run.
 REMOTE_CAPTURE = """
@@ -33,6 +34,13 @@ device=$1
 shift
 snaplen=$1
 shift
+exclude_boot_id=$1
+shift
+if [ -n "$exclude_boot_id" ] && [ -r /proc/sys/kernel/random/boot_id ] &&
+   [ "$(cat /proc/sys/kernel/random/boot_id)" = "$exclude_boot_id" ]; then
+    echo "An independent capture cannot run on the Slate" >&2
+    exit 1
+fi
 tcpdump -i "$device" -nn -s "$snaplen" -U -w - "$@" </dev/null &
 recorder=$!
 ( IFS= read -r stop <&3; kill -TERM "$recorder" 2>/dev/null ) &
@@ -64,6 +72,17 @@ def uplink_addresses(routes):
     return uplinks
 
 
+def uplink_sources(routes, router_command):
+    uplinks = uplink_addresses(routes)
+    for link, sources in uplinks.items():
+        # Some firmware omits source addresses from the default routes.
+        if not sources:
+            command = f"ip -4 -o addr show dev {shlex.quote(link)} scope global"
+            for source in re.findall(r"\binet ([0-9.]+)/", router_command(command)):
+                sources.add(str(ipaddress.IPv4Address(source)))
+    return uplinks
+
+
 def capture_point(value):
     match = re.fullmatch(rf"({DEVICE})=(?:({DEVICE}):)?({DEVICE})", value)
     if not match:
@@ -75,14 +94,16 @@ def capture_point(value):
 
 
 class Capture:
-    def __init__(self, directory, uplink, host, device, packet_filter=(), snaplen=0):
+    def __init__(self, directory, uplink, host, device, packet_filter=(), snaplen=0, *,
+                 exclude_boot_id="", local_prefix=("sudo", "-n")):
         self.uplink = uplink
         self.pcap = directory / f"{uplink}.pcap"
         self.log = directory / f"{uplink}.tcpdump.log"
         if host is None:
-            command = ["sudo", "-n", "tcpdump", "-i", device, "-nn", "-s", str(snaplen), "-U", "-w", "-", *packet_filter]
+            command = [*local_prefix, "tcpdump", "-i", device, "-nn", "-s", str(snaplen), "-U", "-w", "-", *packet_filter]
         else:
-            command = SSH + [host, shlex.join(["sh", "-c", REMOTE_CAPTURE, "slate7-capture", device, str(snaplen), *packet_filter])]
+            command = SSH + [host, shlex.join(["sh", "-c", REMOTE_CAPTURE, "slate7-capture", device, str(snaplen),
+                                              exclude_boot_id, *packet_filter])]
         with self.pcap.open("wb") as packets, self.log.open("wb") as diagnostics:
             self.process = subprocess.Popen(command, stdin=subprocess.PIPE if host else subprocess.DEVNULL,
                                             stdout=packets, stderr=diagnostics, start_new_session=host is not None)

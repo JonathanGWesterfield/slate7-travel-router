@@ -120,14 +120,7 @@ def write_json(path, value):
 
 
 def routes():
-    uplinks = capture.uplink_addresses(capture.router(capture.DEFAULT_ROUTES))
-    for link, sources in uplinks.items():
-        # Some firmware omits source addresses from the route table.
-        if not sources:
-            command = f"ip -4 -o addr show dev {shlex.quote(link)} scope global"
-            for source in re.findall(r"\binet ([0-9.]+)/", capture.router(command)):
-                sources.add(str(ipv4(source)))
-    return uplinks
+    return capture.uplink_sources(capture.router(capture.DEFAULT_ROUTES), capture.router)
 
 
 def sources_filter(sources):
@@ -258,7 +251,7 @@ class SlateLab:
         self.require_client_interface()
         self.client = batch.client_ipv4(self.probe)
         if batch.client_mac(self.probe) in {mac.lower() for mac in allowed["mac_list"]}:
-            raise ValueError("The standby scope includes the wired observing client")
+            raise ValueError("The standby scope includes the observing LAN client")
         self.dashboard = dashboard
         self.observer = lab.Observers(self.directory, args, self.probe)
         return {"https": str(args.probe_ip), "dns_prefix": self.observer.dns_prefix,

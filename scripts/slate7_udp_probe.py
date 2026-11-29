@@ -47,9 +47,11 @@ def echo(bind, listen_port, run_token, seconds):
                 sock.sendto(packet, source)
 
 
-def observe(server, listen_port, run_token, stop, record):
+def observe(server, listen_port, run_token, stop, record, *, source=None):
     marker = prefix(run_token)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        if source is not None:
+            sock.bind((str(source), 0))
         sock.connect((str(server), listen_port))
         sequence = 0
         pending = {}

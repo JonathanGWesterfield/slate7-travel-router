@@ -65,6 +65,20 @@ python3 scripts/slate7-standby-collect.py --qualify-selector \
   --upstream eth0=main-router:br-lan
 ```
 
+## Pin one stock VPN profile
+
+On the Slate, run this command as root with one enabled Dashboard WireGuard tunnel scoped to All Clients. Enable its tunnel kill switch and Enhanced Kill Switch. Start with a saved peer in that tunnel's current WireGuard group. Record a working IPv4 address for `api.ipify.org` before the trial so the bound HTTPS probe can run even while the current tunnel's DNS path is down.
+
+```sh
+wg-selector vpn-fixed "$PEER_ID" --probe-ip "$EXIT_PROBE_IPV4" --json
+```
+
+The command pins a singleton peer list and allows up to 35 seconds for readback and the router-bound HTTPS probe. It reports RPC acknowledgment and timing separately from the saved order, live peer, endpoint, handshake, and router exit. An already-pinned peer is probed without repeating the write. Stock WireGuard retains the pin and handles retries when the endpoint is down.
+
+Exit 0 means the router-bound path was verified. Exit 3 means the probe could not verify that path. Exit 4 means a switch is still pending. A pending switch holds off later selector writes until the saved order and live peer and endpoint confirm it. If the previous state persists, coordinate a router reboot with a local recovery path and inspect the saved selection and kill switches before retrying. The pending record is scoped to the current router boot.
+
+Qualify A → B → A, an unavailable pin, and recovery while A remains blocked. The detached lab records fresh LAN DNS, HTTPS, the expected exit, and independent upstream captures. [Fixed-profile lab runbook](docs/Slate7-Fixed-Lab.md)
+
 ## Stock VPN diagnostics
 
 Run the diagnostics from a Mac on the Slate's LAN using the configured `slate7` SSH alias and a known SSH host key. The script uses the firmware's loopback RPC over SSH. Python 3 is sufficient for router inspection. The optional client probes also use macOS `route`, `dig`, and `curl`.

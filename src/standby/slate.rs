@@ -6,7 +6,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const RPC: &str =
+pub(crate) mod fixed;
+
+const GET_TUNNEL: &str =
     r#"{"jsonrpc":"2.0","id":1,"method":"call","params":["","vpn-client","get_tunnel",{}]}"#;
 const EXIT_HOST: &str = "api.ipify.org";
 const EXIT_URL: &str = "https://api.ipify.org/";
@@ -88,7 +90,13 @@ impl Slate {
     }
 
     fn dashboard(&self) -> Result<Dashboard> {
-        let response = self.run(
+        let response = self.rpc(GET_TUNNEL)?;
+        let policy = self.run("jq", &["-ercS", DASHBOARD_QUERY], Some(&response))?;
+        Dashboard::parse(&policy)
+    }
+
+    fn rpc(&self, request: &str) -> Result<String> {
+        self.run(
             "curl",
             &[
                 "-q",
@@ -105,32 +113,36 @@ impl Slate {
                 "@-",
                 "http://127.0.0.1/rpc",
             ],
-            Some(RPC),
-        )?;
-        let policy = self.run("jq", &["-ercS", DASHBOARD_QUERY], Some(&response))?;
-        Dashboard::parse(&policy)
+            Some(request),
+        )
     }
 
     fn check_saved(&self, dashboard: &Dashboard) -> Result<()> {
         for tunnel in [&dashboard.primary, &dashboard.standby] {
-            let prefix = format!("{}_", tunnel.group);
-            let rows = self.run(
-                "cat",
-                &[&format!("/etc/vpn_profiles.d/profile{}", tunnel.id)],
-                None,
-            )?;
-            let peers = rows.split_whitespace().map(|row| {
-                row.strip_prefix(&prefix)
-                    .and_then(|value| value.parse::<u32>().ok())
-            });
-            if !peers.eq(tunnel.peers.iter().copied().map(Some)) {
-                return Err(format!(
-                    "Dashboard and saved profile list disagree for tunnel {}",
-                    tunnel.id
-                ));
-            }
+            self.check_saved_tunnel(tunnel)?;
         }
         Ok(())
+    }
+
+    fn check_saved_tunnel(&self, tunnel: &Tunnel) -> Result<()> {
+        let prefix = format!("{}_", tunnel.group);
+        let rows = self.run(
+            "cat",
+            &[&format!("/etc/vpn_profiles.d/profile{}", tunnel.id)],
+            None,
+        )?;
+        let peers = rows.split_whitespace().map(|row| {
+            row.strip_prefix(&prefix)
+                .and_then(|value| value.parse::<u32>().ok())
+        });
+        if peers.eq(tunnel.peers.iter().copied().map(Some)) {
+            Ok(())
+        } else {
+            Err(format!(
+                "Dashboard and saved profile list disagree for tunnel {}",
+                tunnel.id
+            ))
+        }
     }
 
     fn check_network_config(&self, tunnel: &Tunnel) -> Result<()> {
@@ -833,7 +845,13 @@ mod tests {
         let lock = rotation_lock(&lock_path).unwrap();
         assert!(rotation_lock(&lock_path).is_err());
         drop(lock);
-        assert!(rotation_lock(&lock_path).is_ok());
+        // A concurrently spawned helper can briefly inherit the descriptor
+        // until exec closes it. Allow that handoff without masking a stuck lock.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while rotation_lock(&lock_path).is_err() {
+            assert!(Instant::now() < deadline, "rotation lock was not released");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::fs::remove_file(lock_path).unwrap();
     }
 }

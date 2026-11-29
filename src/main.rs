@@ -1,5 +1,6 @@
 mod standby;
 
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::process::ExitCode;
 use wg_selector::daemon::{self, Startup, UnavailableRouter};
@@ -28,14 +29,20 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         (false, ["status", "--json"]) => standby::status(),
-        (false, ["standby", "rotate", "--peer", peer, "--json"]) => match peer.parse::<u32>() {
-            Ok(id) if id > 0 && peer.bytes().all(|byte| byte.is_ascii_digit()) => {
-                standby::rotate(id)
-            }
-            _ => Err("Expected a positive numeric peer ID".into()),
-        },
+        (false, ["standby", "rotate", "--peer", peer, "--json"]) =>
+            parse_peer(peer).and_then(standby::rotate),
+        (false, ["vpn-fixed", "--reconcile", "--json"]) => standby::reconcile_fixed(),
+        (false, ["vpn-fixed", peer, "--probe-ip", address, "--json"]) => {
+            parse_peer(peer).and_then(|id| {
+                let address: Ipv4Addr = address.parse().map_err(|_| "Expected an IPv4 probe address")?;
+                if address.is_unspecified() || address.is_multicast() || address.is_broadcast() || address.is_loopback() {
+                    return Err("Expected a unicast IPv4 address for api.ipify.org".into());
+                }
+                standby::select_fixed(id, address)
+            })
+        }
         _ => Err(
-            "Usage: wg-selector --version | status --json | standby rotate --peer ID --json | daemon | ctl COMMAND".into(),
+            "Usage: wg-selector --version | status --json | standby rotate --peer ID --json | vpn-fixed ID --probe-ip IPV4 --json | vpn-fixed --reconcile --json | daemon | ctl COMMAND".into(),
         ),
     };
     match result {
@@ -44,5 +51,12 @@ fn main() -> ExitCode {
             eprintln!("{error}");
             ExitCode::from(2)
         }
+    }
+}
+
+fn parse_peer(peer: &str) -> Result<u32, String> {
+    match peer.parse::<u32>() {
+        Ok(id) if id > 0 && peer.bytes().all(|byte| byte.is_ascii_digit()) => Ok(id),
+        _ => Err("Expected a positive numeric peer ID".into()),
     }
 }

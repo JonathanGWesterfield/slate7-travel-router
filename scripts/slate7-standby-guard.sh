@@ -17,11 +17,16 @@ rpc() {
 
 read_rules() {
     response=$(printf '%s' '{"jsonrpc":"2.0","id":1,"method":"call","params":["","vpn-client","get_tunnel",{}]}' | rpc) || return 1
-    printf '%s' "$response" | jq -ecS '
+    printf '%s' "$response" | jq -ecS --argjson fixed_id "${1-null}" '
         .result | select(.tunnels and .default_tunnels) |
         {tunnels: [.tunnels[] | {tunnel_id, enabled, killswitch, from, to,
             via: (.via | {type, configs})}], default_tunnels: [.default_tunnels[] |
-            {enabled, via: .via.via}]}'
+            {enabled, via: .via.via}]} as $policy |
+        if $fixed_id == null then $policy else
+            {policy: $policy, interface: ([.tunnels[] |
+                select(.tunnel_id == $fixed_id and .enabled == true) | .via.via] |
+                select(length == 1) | .[0])}
+        end'
 }
 
 owns_claim() {
@@ -46,6 +51,62 @@ renew_lease() {
     mv lease.new lease
 }
 
+restore_fixed() (
+    expected=$1
+    if [ -e /var/lock/wg-selector-fixed.pending ] && [ -x ./wg-selector ]; then
+        timeout -s KILL 12 ./wg-selector vpn-fixed --reconcile --json || :
+    fi
+    exec 8>>/var/lock/wg-selector.lock
+    flock -w 5 8 || exit 1
+    if [ -e /var/lock/wg-selector-fixed.pending ]; then
+        printf '%s\n' 'Stock switch is still uncertain. Retaining the rollback snapshot and refusing another write.' >&2
+        exit 1
+    fi
+    current=$(read_rules) || exit 1
+    id=$(jq -er '.tunnel' fixed.json) || exit 1
+    peer=$(jq -er '.peer' fixed.json) || exit 1
+    alternate=$(jq -er '.alternate' fixed.json) || exit 1
+    group=$(jq -er '.group' fixed.json) || exit 1
+    # shellcheck disable=SC2016 # $id is a jq argument.
+    layout='.tunnels |= map(if .tunnel_id == $id then del(.via.configs[0].id_list) else . end)'
+    [ "$(printf '%s' "$current" | jq -ecS --argjson id "$id" "$layout")" = \
+      "$(printf '%s' "$expected" | jq -ecS --argjson id "$id" "$layout")" ] || {
+        printf '%s\n' 'Unrelated Dashboard policy changed during the fixed run; preserving the snapshot' >&2
+        exit 1
+    }
+    if [ "$current" != "$expected" ] && [ ! -e fixed-restore-attempt ]; then
+        printf '%s' "$current" | jq -e --argjson id "$id" --argjson a "$peer" --argjson b "$alternate" '
+            .tunnels[] | select(.tunnel_id == $id) |
+            .via.configs[0].id_list | . == [$a] or . == [$b]' >/dev/null || exit 1
+        # Record intent once. The router can still apply a request after curl
+        # times out, so subsequent watchdog attempts only check readback.
+        : > fixed-restore-attempt
+        rpc < restore-fixed.json >/dev/null || true
+    fi
+    order=$(jq -r --argjson id "$id" --arg group "$group" '
+        .tunnels[] | select(.tunnel_id == $id) |
+        .via.configs[0].id_list[] | $group + "_" + tostring' baseline.json) || exit 1
+    key=$(uci -q get "wireguard.peer_$peer.public_key") || exit 1
+    endpoint=$(uci -q get "wireguard.peer_$peer.end_point") || exit 1
+    until_time=$(( $(uptime_seconds) + 24 ))
+    while [ "$(uptime_seconds)" -lt "$until_time" ]; do
+        snapshot=$(read_rules "$id") || snapshot=''
+        policy=$(printf '%s' "$snapshot" | jq -ecS .policy) || policy=''
+        device=$(printf '%s' "$snapshot" | jq -er .interface) || device=''
+        case "$device" in
+            wgclient*) case "${device#wgclient}" in *[!0-9]*) device='' ;; esac ;;
+            *) device='' ;;
+        esac
+        if [ "$policy" = "$expected" ] && [ -n "$device" ] &&
+           [ "$(cat "/etc/vpn_profiles.d/profile$id")" = "$order" ] &&
+           [ "$(wg show "$device" endpoints 2>/dev/null)" = "$(printf '%s\t%s' "$key" "$endpoint")" ]; then
+            exit 0
+        fi
+        sleep 1
+    done
+    exit 1
+)
+
 restore() {
     [ ! -f restored ] || return 0
     owns_claim || return 1
@@ -59,8 +120,12 @@ restore() {
     fi
     baseline=$(cat baseline.json)
     current=$(read_rules) || return 1
+    if [ -f fixed.json ]; then
+        restore_fixed "$baseline" || return 1
+        current=$(read_rules) || return 1
+    else
     # Restore only fields this lab can write on the two owned rules.
-    for payload in restore-*.json; do
+    for payload in restore-[0-9]*.json; do
         id=$(jq -er '.params[3].tunnel_id' "$payload") || return 1
         projection=".tunnels[] | select(.tunnel_id == \$id) | {enabled, from, via}"
         wanted=$(printf '%s' "$baseline" | jq -ecS --argjson id "$id" "$projection") || return 1
@@ -73,6 +138,7 @@ restore() {
             current=$(read_rules) || return 1
         fi
     done
+    fi
     [ "$current" = "$baseline" ] || return 1
     rm -f runtime-original.conf runtime-candidate.conf runtime-wg-error.log
     : > restored
@@ -114,7 +180,7 @@ case "$1" in
         exec 9>rpc.lock
         # A heartbeat can arrive while the bounded selector command holds the lock.
         case "$1" in
-            heartbeat) flock -w 28 9 ;;
+            heartbeat) flock -w 45 9 ;;
             *) flock -w 12 9 ;;
         esac
         case "$1" in
@@ -146,6 +212,18 @@ case "$1" in
                         [ -s runtime-original.conf ] && [ -s runtime-device ] || exit 1
                         : > runtime-dirty
                         renew_lease "$now"
+                        ;;
+                    vpn-fixed)
+                        [ "$#" = 5 ] && [ "$3" = --probe-ip ] && [ "$5" = --json ] || exit 2
+                        case "$2" in ''|*[!0-9]*) exit 2 ;; esac
+                        [ -s fixed.json ] && [ -s restore-fixed.json ] || exit 1
+                        # This path can poll for 35 seconds while holding the
+                        # guard lock. Reserve time for the command and cleanup.
+                        printf '%s\n' "$now" > last-write
+                        printf '%s\n' "$((now + 55))" > lease.new
+                        mv lease.new lease
+                        timeout -s KILL 42 ./wg-selector "$@"
+                        exit "$?"
                         ;;
                     --version|status) ;;
                     *) exit 2 ;;

@@ -177,7 +177,7 @@ def stage_control(guard, original, args):
     return binary, device, resolver
 
 
-def check_udp_receiver(args):
+def check_udp_receiver(args, *, source=None):
     stop = threading.Event()
     replied = False
 
@@ -190,7 +190,7 @@ def check_udp_receiver(args):
     timer = threading.Timer(3, stop.set)
     timer.start()
     try:
-        batch.udp.observe(args.udp_server, args.udp_port, args.token, stop, record)
+        batch.udp.observe(args.udp_server, args.udp_port, args.token, stop, record, source=source)
     finally:
         timer.cancel()
         timer.join()

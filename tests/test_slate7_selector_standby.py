@@ -212,13 +212,13 @@ class QualificationCommandTests(unittest.TestCase):
     def test_udp_preflight_requires_a_matching_reply(self):
         args = SimpleNamespace(udp_server=UDP, udp_port=5207, token=TOKEN)
 
-        def reply(server, port, token, stop, record):
-            self.assertEqual((server, port, token), (UDP, 5207, TOKEN))
+        def reply(server, port, token, stop, record, *, source):
+            self.assertEqual((server, port, token, source), (UDP, 5207, TOKEN, SOURCE))
             record("reply", 1.0, 1)
             self.assertTrue(stop.is_set())
 
         with patch.object(collector.batch.udp, "observe", reply):
-            collector.check_udp_receiver(args)
+            collector.check_udp_receiver(args, source=SOURCE)
         with patch.object(collector.batch.udp, "observe"), self.assertRaisesRegex(ValueError, "No reply from UDP receiver"):
             collector.check_udp_receiver(args)
 
